@@ -61,7 +61,7 @@ node dist/shorthand-notes.mjs capture --vault "/path/to/vault" --note "Meetings/
 
 Capture keeps following the app across recordings until you stop it. Add `--exit-after-session` to end after one recording instead; that is how the Shorthand app runs capture when it fills a Google Doc for a meeting.
 
-With `--sink google`, each meeting gets a new tab in the doc named in `google-credentials.json`. Pass `--google-document <id>` to write into the first tab of that document instead; the Shorthand app does this when it makes a doc for each meeting.
+With `--sink google`, each meeting gets a new tab in the doc named in `google-credentials.json`. Pass `--google-document <id>` to write into the first tab of that document instead; the Shorthand app does this when it makes a doc for each meeting. Pass `--google-tab-in <id>` to add the meeting's tab to another doc instead of the one in the credentials file; the Shorthand app does this for its daily and weekly docs, and to continue in the last meeting's doc.
 
 Add `--google-transcript` to capture to keep a copy of the transcript in the same doc: a **Transcript** tab nested under the meeting's tab, or a top-level **Transcript** tab with `--google-document`. The sidecar file is still written; the tab is rewritten from it every 10 seconds and once more when capture ends.
 

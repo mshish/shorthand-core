@@ -56,7 +56,7 @@ import type { GoogleTranscriptMirror } from "shorthand-core/google";
 function usage(message?: string): number {
   if (message !== undefined) console.error(message);
   console.error(
-    "Usage:\n  shorthand-notes capture --note <meeting-note.md> [--vault <path>] [--sidecar <transcript.md>] [--shorthand <path>] [--fake-stream [script-path]] [--no-reconnect] [--exit-after-session] [--enhance] [--assisted-notes] [--guidance-file <path>] [--sink markdown|google] [--google-document <id>] [--google-transcript] [--backend claude|llm|codex|cursor|acp] [--agent-stub <script>] [--claude <path>] [--codex-exe <path>] [--codex-model <model>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes enhance --note <path> --transcript <path> [--vault <path>] [--tier tick|link] [--sink markdown|google] [--google-document <id>] [--backend claude|llm|codex|cursor|acp] [--dry-run] [--agent-stub <script>] [--claude <path>] [--codex-exe <path>] [--codex-model <model>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes init-note --vault <path> --note <path> [--title <text>] [--sidecar <path>]\n  shorthand-notes read-block --note <path> [--vault <path>]\n  shorthand-notes set-sections --note <path> [--vault <path>] --json <file> (--expect-hash <sha256> | --force)\n  shorthand-notes default-guidance [--assisted-notes] [--sink markdown|google]\n\n--backend llm makes its requests through the running Shorthand app, which holds the provider key; open Shorthand before capture.",
+    "Usage:\n  shorthand-notes capture --note <meeting-note.md> [--vault <path>] [--sidecar <transcript.md>] [--shorthand <path>] [--fake-stream [script-path]] [--no-reconnect] [--exit-after-session] [--enhance] [--assisted-notes] [--guidance-file <path>] [--sink markdown|google] [--google-document <id> | --google-tab-in <id>] [--google-transcript] [--backend claude|llm|codex|cursor|acp] [--agent-stub <script>] [--claude <path>] [--codex-exe <path>] [--codex-model <model>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes enhance --note <path> --transcript <path> [--vault <path>] [--tier tick|link] [--sink markdown|google] [--google-document <id> | --google-tab-in <id>] [--backend claude|llm|codex|cursor|acp] [--dry-run] [--agent-stub <script>] [--claude <path>] [--codex-exe <path>] [--codex-model <model>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes init-note --vault <path> --note <path> [--title <text>] [--sidecar <path>]\n  shorthand-notes read-block --note <path> [--vault <path>]\n  shorthand-notes set-sections --note <path> [--vault <path>] --json <file> (--expect-hash <sha256> | --force)\n  shorthand-notes default-guidance [--assisted-notes] [--sink markdown|google]\n\n--backend llm makes its requests through the running Shorthand app, which holds the provider key; open Shorthand before capture.",
   );
   return 2;
 }
@@ -72,10 +72,26 @@ const KNOWN_FLAGS = new Set([
   "--tier", "--dry-run", "--agent-stub", "--claude", "--sink", "--backend", "--codex-exe",
   "--codex-model", "--codex-base-url", "--llm-provider", "--llm-model", "--llm-base-url",
   "--exit-after-session", "--cursor-exe", "--cursor-model", "--acp-exe", "--acp-args", "--acp-model",
-  "--google-document", "--google-transcript", "--assisted-notes", "--guidance-file",
+  "--google-document", "--google-tab-in", "--google-transcript", "--assisted-notes", "--guidance-file",
 ]);
 
 class ArgumentError extends Error {}
+
+/**
+ * Which Google Doc the notes go to when it is not the credentials file's shared one.
+ * `--google-document`: the host made a doc for this note alone (the app's "a doc per
+ * meeting" setting), so the notes go in its first tab. `--google-tab-in`: a shared doc the
+ * host chose (its daily or weekly doc, or the last meeting's doc), so the note gets a new
+ * tab there, as it would in the credentials file's doc.
+ */
+function googleDocumentOptions(args: readonly string[]): { documentId?: string; tabInDocumentId?: string } {
+  const ownDocument = argumentValue(args, "--google-document");
+  const tabInDocument = argumentValue(args, "--google-tab-in");
+  return {
+    ...(ownDocument === undefined ? {} : { documentId: ownDocument }),
+    ...(tabInDocument === undefined ? {} : { tabInDocumentId: tabInDocument }),
+  };
+}
 
 function argumentValue(args: readonly string[], flag: string, optionalValue = false): string | undefined {
   const assigned = args.find((argument) => argument.startsWith(`${flag}=`));
@@ -220,9 +236,8 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
   if (args.includes("--google-transcript")) {
     // Loaded dynamically for the same reason as the Google sink in createEnhanceRunner.
     const { resolveGoogleTranscriptMirror } = await import("shorthand-core/google");
-    const ownDocument = argumentValue(args, "--google-document");
     const resolvedMirror = await resolveGoogleTranscriptMirror(note, environment, {
-      ...(ownDocument === undefined ? {} : { documentId: ownDocument }),
+      ...googleDocumentOptions(args),
       intervalMs: DEFAULT_CONFIG.googleTranscriptIntervalMs,
       onError: (message) => console.error(message),
     });
@@ -788,12 +803,8 @@ export async function createEnhanceRunner(
     // invocation — init-note, read-block, set-sections, and capture/enhance even with the
     // default --sink markdown — bloating dist/shorthand-notes.mjs from ~700KB to ~32MB.
     const { resolveGoogleDocsSink } = await import("shorthand-core/google");
-    // `--google-document`: the host made a doc for this note alone (the app's "a doc per
-    // meeting" setting), so the notes go in its first tab rather than a new tab in the
-    // shared doc the credentials file names.
-    const ownDocument = argumentValue(args, "--google-document");
     const resolved = await resolveGoogleDocsSink(note, environment, {
-      ...(ownDocument === undefined ? {} : { documentId: ownDocument }),
+      ...googleDocumentOptions(args),
       ...(startedAt === undefined ? {} : { startedAt }),
       // A line the host reads to rename what it shows for the notes (the Shorthand app
       // renames a doc made for one meeting, and its overlay link). The prefix is fixed.

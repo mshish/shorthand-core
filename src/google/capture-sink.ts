@@ -35,6 +35,13 @@ export type ResolveGoogleSinkOptions = Readonly<{
    * meeting" setting). Its first tab is the note's tab, so no tab is minted.
    */
   documentId?: string;
+  /**
+   * A shared document the host chose for this note in place of the credentials file's
+   * `document_id`, written exactly like that one: a new tab is minted for the note. The
+   * Shorthand app passes its daily or weekly doc, or the doc the last meeting went into
+   * when the user asks to continue there. Exclusive with `documentId`.
+   */
+  tabInDocumentId?: string;
   capturesDirectory?: string;
   /** Test seam only; production always builds a GoogleApiDocsClient. */
   api?: GoogleDocsApi;
@@ -105,10 +112,12 @@ export async function resolveCaptureTarget(
   const credentials = await readCredentials(credsPath);
   if (!credentials.ok) return { ok: false, message: credentials.message };
 
-  const ownDocument = options.documentId !== undefined && options.documentId.trim().length > 0
-    ? options.documentId.trim()
-    : undefined;
-  const documentId = ownDocument ?? credentials.value.document_id;
+  const ownDocument = nonBlank(options.documentId);
+  const tabInDocument = nonBlank(options.tabInDocumentId);
+  if (ownDocument !== undefined && tabInDocument !== undefined) {
+    return { ok: false, message: "Give a meeting's own Google Doc or a doc to add its tab to, not both." };
+  }
+  const documentId = ownDocument ?? tabInDocument ?? credentials.value.document_id;
   if (documentId === undefined) {
     return { ok: false, message: "No Google Doc selected; connect your Google account and choose a target document, then retry." };
   }
@@ -142,6 +151,11 @@ export async function resolveCaptureTarget(
     ok: true,
     target: { documentId, tabId: state.tabId, ownDocument: ownDocument !== undefined, api, statePath, state },
   };
+}
+
+function nonBlank(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed === undefined || trimmed.length === 0 ? undefined : trimmed;
 }
 
 export async function writeCaptureState(statePath: string, state: CaptureState): Promise<void> {

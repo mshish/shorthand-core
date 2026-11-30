@@ -14,6 +14,9 @@ import {
 
 export const GOOGLE_DOCS_SCOPE = "https://www.googleapis.com/auth/drive.file";
 
+/** "2026-11-30 - Title", or "Mon 11-30 - Title" for a tab already under its week. */
+export type TabTitleStyle = "date" | "weekday";
+
 export type GoogleDocsNoteSinkOptions = Readonly<{
   documentId: string;
   tabId: string;
@@ -23,6 +26,8 @@ export type GoogleDocsNoteSinkOptions = Readonly<{
   startedAt?: Date;
   /** Rename the notes tab when the agent names the meeting. Off for a doc made for one meeting, whose file name the host owns. */
   renameTab?: boolean;
+  /** How the name leads: the date (default), or the weekday and day of month. */
+  tabTitleStyle?: TabTitleStyle;
   /** Called with the full name (date first) each time the agent names or renames the meeting. */
   onRenamed?: (name: string) => void;
   /** Injectable for tests. */
@@ -55,6 +60,7 @@ export class GoogleDocsNoteSink implements NoteSink {
   readonly #api: GoogleDocsApi;
   readonly #startedAt: Date;
   readonly #renameTab: boolean;
+  readonly #tabTitleStyle: TabTitleStyle;
   readonly #onRenamed: ((name: string) => void) | undefined;
   readonly #now: () => Date;
   readonly #locale: string | undefined;
@@ -71,6 +77,7 @@ export class GoogleDocsNoteSink implements NoteSink {
     this.#now = options.now ?? (() => new Date());
     this.#startedAt = options.startedAt ?? this.#now();
     this.#renameTab = options.renameTab ?? true;
+    this.#tabTitleStyle = options.tabTitleStyle ?? "date";
     this.#onRenamed = options.onRenamed;
     this.#locale = options.locale;
     this.#timeZone = options.timeZone;
@@ -93,7 +100,10 @@ export class GoogleDocsNoteSink implements NoteSink {
   async setTitle(title: string): Promise<void> {
     const trimmed = title.trim();
     if (trimmed.length === 0) return;
-    const name = `${isoDate(this.#startedAt, this.#timeZone)} - ${trimmed}`;
+    const lead = this.#tabTitleStyle === "weekday"
+      ? weekdayDate(this.#startedAt, this.#timeZone)
+      : isoDate(this.#startedAt, this.#timeZone);
+    const name = `${lead} - ${trimmed}`;
     if (name === this.#name) return;
     if (this.#renameTab) {
       const result = await this.#api.batchUpdate(this.#documentId, [
@@ -208,6 +218,18 @@ function isoDate(date: Date, timeZone: string | undefined): string {
   }).formatToParts(date);
   const part = (type: string) => parts.find((entry) => entry.type === type)?.value ?? "";
   return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+/** "Mon 11-30": English day abbreviation, month and day unpadded, no year. */
+function weekdayDate(date: Date, timeZone: string | undefined): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    weekday: "short",
+    month: "numeric",
+    day: "numeric",
+    ...(timeZone === undefined ? {} : { timeZone }),
+  }).formatToParts(date);
+  const part = (type: string) => parts.find((entry) => entry.type === type)?.value ?? "";
+  return `${part("weekday")} ${part("month")}-${part("day")}`;
 }
 
 function formatDuration(milliseconds: number): string {

@@ -265,6 +265,32 @@ describe("resolveGoogleDocsSink", () => {
       expect(result.ok).toBe(true);
     });
 
+    test("nests the tab under its week's tab, making that tab only when it is missing", async () => {
+      const directory = await scratchDir();
+      const credentialsPath = await writeCredentials(directory, VALID);
+      const week = "Nov 30 – Dec 6";
+      const minted: Array<{ title: string; parentTabId?: string }> = [];
+      let tabs = [{ tabId: "t.0", title: "Tab 1", bodyEndIndex: 1, paragraphs: [], childTabs: [] }];
+      const api = fakeApi({
+        getDocument: async () => ({ ok: true, value: { revisionId: "r1", tabs } }),
+        addDocumentTab: async (_documentId, title, options = {}) => {
+          minted.push({ title, ...options });
+          const tabId = `t.${minted.length}`;
+          if (options.parentTabId === undefined) tabs = [...tabs, { tabId, title, bodyEndIndex: 1, paragraphs: [], childTabs: [] }];
+          return { ok: true, value: { tabId } };
+        },
+      });
+      const options = { credentialsPath, api, tabInDocumentId: "weekly-doc", parentTabTitle: week };
+      const first = await resolveGoogleDocsSink(join(directory, "monday.md"), {}, { ...options, capturesDirectory: join(directory, "a") });
+      const second = await resolveGoogleDocsSink(join(directory, "tuesday.md"), {}, { ...options, capturesDirectory: join(directory, "b") });
+      expect(first.ok && second.ok).toBe(true);
+      expect(minted).toEqual([
+        { title: week },
+        { title: "monday", parentTabId: "t.1" },
+        { title: "tuesday", parentTabId: "t.1" },
+      ]);
+    });
+
     test("refuses to be given together with the note's own document", async () => {
       const directory = await scratchDir();
       const credentialsPath = await writeCredentials(directory, VALID);

@@ -85,7 +85,7 @@ describe("buildTableFillRequests", () => {
     ], [
       { at: 0, rows: [[cell("a"), cell("b")]] },
       { at: 5, rows: [[cell("c")]] },
-    ]);
+    ], 468);
     const inserts = requests.filter((request) => "insertText" in request).map((request) => [request.insertText!.location!.index, request.insertText!.text]);
     expect(inserts).toEqual([[22, "c"], [7, "b"], [5, "a"]]);
   });
@@ -93,7 +93,7 @@ describe("buildTableFillRequests", () => {
   test("a callout shades its one cell and drops the content's last newline, which the cell already has", () => {
     const requests = buildTableFillRequests("t1", [{ startIndex: 3, cellStarts: [[5]] }], [
       { at: 0, rows: [[{ text: "Risk\nVendor late\n", spans: [{ start: 0, end: 4, style: { kind: "bold" } }], dates: [] }]], callout: "warning" },
-    ]);
+    ], 468);
     expect(requests[0]!.updateTableCellStyle).toMatchObject({
       tableStartLocation: { tabId: "t1", index: 3 },
       tableCellStyle: { backgroundColor: { color: { rgbColor: { red: 0.996, green: 0.969, blue: 0.878 } } } },
@@ -102,8 +102,29 @@ describe("buildTableFillRequests", () => {
     expect(requests.at(-1)!.updateTextStyle).toMatchObject({ range: { startIndex: 5, endIndex: 9 }, textStyle: { bold: true } });
   });
 
+  test("sizes each table's columns at its start index, before its cells move anything", () => {
+    const requests = buildTableFillRequests("t1", [
+      { startIndex: 3, cellStarts: [[5, 7]] },
+      { startIndex: 20, cellStarts: [[22]] },
+    ], [
+      { at: 0, rows: [[cell("Owner"), cell("A task that runs on for a good many words")]] },
+      { at: 5, rows: [[cell("c")]], callout: "info" },
+    ], 468);
+    const columns = requests.filter((request) => "updateTableColumnProperties" in request);
+    expect(columns.map((request) => request.updateTableColumnProperties!.columnIndices)).toEqual([[0], [1]]);
+    expect(columns[0]!.updateTableColumnProperties).toMatchObject({
+      tableStartLocation: { tabId: "t1", index: 3 },
+      tableColumnProperties: { widthType: "FIXED_WIDTH", width: { unit: "PT" } },
+      fields: "widthType,width",
+    });
+    // The callout's table is filled first and gets no widths; the first table's widths precede its own inserts.
+    const firstWidth = requests.indexOf(columns[0]!);
+    expect(requests.findIndex((request) => request.insertText?.location?.index === 22)).toBeLessThan(firstWidth);
+    expect(firstWidth).toBeLessThan(requests.findIndex((request) => request.insertText?.location?.index === 7));
+  });
+
   test("refuses to fill when the tab holds a different number of tables than were written", () => {
-    expect(() => buildTableFillRequests("t1", [], [{ at: 0, rows: [[cell("a")]] }])).toThrow();
+    expect(() => buildTableFillRequests("t1", [], [{ at: 0, rows: [[cell("a")]] }], 468)).toThrow();
   });
 
   test("a muted span becomes small grey text", () => {

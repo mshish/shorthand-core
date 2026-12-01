@@ -48,6 +48,11 @@ export type DocsTab = Readonly<{
   /** The tab's name as shown in the doc. Optional so test fakes need not set it. */
   title?: string;
   bodyEndIndex: number;
+  /**
+   * The width text can use, in points: the page less its left and right margins. Absent
+   * for a pageless tab, or when the read carried no page size.
+   */
+  textWidthPt?: number;
   /** The tab's top-level blocks in order. Tables are here too, so a reader narrows with `"table" in block`. */
   paragraphs: readonly DocsBlock[];
   childTabs: readonly DocsTab[];
@@ -210,13 +215,32 @@ function toDocsTab(tab: docs_v1.Schema$Tab): DocsTab {
   const bodyEndIndex = content.reduce((max, element) => Math.max(max, element.endIndex ?? 0), 0);
   const paragraphs = toDocsBlocks(content, lists);
   const title = tab.tabProperties?.title;
+  const textWidthPt = textWidthOf(tab.documentTab?.documentStyle);
   return {
     tabId: tab.tabProperties?.tabId ?? "",
     ...(typeof title === "string" ? { title } : {}),
     bodyEndIndex,
+    ...(textWidthPt === undefined ? {} : { textWidthPt }),
     paragraphs,
     childTabs: (tab.childTabs ?? []).map(toDocsTab),
   };
+}
+
+/** Docs' default page margin, one inch, for a side the read leaves out. */
+const DEFAULT_MARGIN_PT = 72;
+
+/**
+ * Page width less the side margins. A pageless tab has none: Docs does not render its page
+ * size or margins (developers.google.com/docs/api/reference/rest/v1/documents#DocumentStyle).
+ * shortcut: a section's own margins (SectionStyle) are not read, so a doc whose sections
+ * override the document's margins gets the document's; read them if that shows up.
+ */
+function textWidthOf(style: docs_v1.Schema$DocumentStyle | undefined): number | undefined {
+  if (style?.documentFormat?.documentMode === "PAGELESS") return undefined;
+  const page = style?.pageSize?.width?.magnitude;
+  if (page === undefined || page === null) return undefined;
+  const width = page - (style?.marginLeft?.magnitude ?? DEFAULT_MARGIN_PT) - (style?.marginRight?.magnitude ?? DEFAULT_MARGIN_PT);
+  return width > 0 ? width : undefined;
 }
 
 /**

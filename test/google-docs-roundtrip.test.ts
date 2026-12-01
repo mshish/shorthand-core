@@ -61,6 +61,35 @@ describe("Google Docs round trip through the API's own document shape", () => {
     }]);
   });
 
+  test("column widths: fitted to the content and the page, absent from the read, and no churn on rewrite", async () => {
+    const markdown = "| Vendor | Price | Notes |\n| --- | --- | --- |\n| Acme | $1,200 | Cheapest, but could not commit to the Q3 delivery window |\n\n> [!warning] Risk\n> Delivery may slip.";
+    const { fake } = await expectStableRoundTrip([{ heading: "Vendors", markdown }]);
+    const [widths, callout] = fake.columnWidths() as [number[], (number | undefined)[]];
+    expect(callout).toEqual([undefined]);
+    expect(widths.reduce((total, width) => total + width, 0)).toBeCloseTo(468, 0);
+    expect(widths[2]).toBeGreaterThan(widths[0]! + widths[1]!);
+  });
+
+  test("column widths: a pageless doc is fitted to the default text width, a custom page to its own", async () => {
+    const sections = [{ heading: "T", markdown: "| A | B |\n| --- | --- |\n| 1 | 2 |" }];
+    const total = (fake: FakeDocs) => fake.columnWidths()[0]!.reduce((sum: number, width) => sum + width!, 0);
+
+    const pageless = new FakeDocs();
+    pageless.documentStyle = { ...pageless.documentStyle, documentFormat: { documentMode: "PAGELESS" } };
+    expect(await sinkOn(pageless).write(sections, pageless.revisionId)).toMatchObject({ status: "written" });
+    expect(total(pageless)).toBeCloseTo(468, 0);
+
+    const a4 = new FakeDocs();
+    a4.documentStyle = {
+      ...a4.documentStyle,
+      pageSize: { width: { magnitude: 595, unit: "PT" } },
+      marginLeft: { magnitude: 36, unit: "PT" },
+      marginRight: { magnitude: 36, unit: "PT" },
+    };
+    expect(await sinkOn(a4).write(sections, a4.revisionId)).toMatchObject({ status: "written" });
+    expect(total(a4)).toBeCloseTo(523, 0);
+  });
+
   test("highlight: read back as ==text==, beside other styling", async () => {
     const { read, fake } = await expectStableRoundTrip([{ heading: "Notes", markdown: "Ship on ==**Friday**== unless *legal* objects." }]);
     expect(fake.batches).toHaveLength(1);

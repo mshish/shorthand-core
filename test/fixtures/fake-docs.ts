@@ -17,7 +17,7 @@ type TextStyle = docs_v1.Schema$TextStyle;
 type Unit = { ch: string; style: TextStyle } | { date: docs_v1.Schema$DateElementProperties; style: TextStyle };
 type Para = { kind: "p"; units: Unit[]; namedStyleType: string; bullet?: { listId: string; nestingLevel: number } };
 type Cell = { content: Para[]; style: docs_v1.Schema$TableCellStyle };
-type Table = { kind: "t"; rows: Cell[][] };
+type Table = { kind: "t"; rows: Cell[][]; columns: docs_v1.Schema$TableColumnProperties[] };
 type Elem = Para | Table;
 type Placed = { para: Para; container: Elem[]; start: number; end: number };
 
@@ -104,6 +104,7 @@ export class FakeDocs {
       return this.#insertUnit(request.insertDate.location!.index!, { date: { ...properties }, style: {} });
     }
     if (request.updateTableCellStyle) return this.#cellStyle(request.updateTableCellStyle);
+    if (request.updateTableColumnProperties) return this.#columnProperties(request.updateTableColumnProperties);
     if (request.updateDocumentTabProperties) return;
     throw new Error(`fake does not model ${Object.keys(request)[0]}`);
   }
@@ -268,7 +269,11 @@ export class FakeDocs {
     // The paragraph the new newline closed ends at index + 1; the table goes right after it.
     const closed = this.#placed().find((placed) => placed.end === index + 1)!;
     const cell = (): Cell => ({ content: [emptyPara()], style: {} });
-    const table: Table = { kind: "t", rows: Array.from({ length: insert.rows! }, () => Array.from({ length: insert.columns! }, cell)) };
+    const table: Table = {
+      kind: "t",
+      rows: Array.from({ length: insert.rows! }, () => Array.from({ length: insert.columns! }, cell)),
+      columns: Array.from({ length: insert.columns! }, () => ({ widthType: "EVENLY_DISTRIBUTED" })),
+    };
     closed.container.splice(closed.container.indexOf(closed.para) + 1, 0, table);
   }
 
@@ -283,6 +288,35 @@ export class FakeDocs {
       }
     }
   }
+
+  /** The documented rules: a width under 5pt is a 400, and no indices means every column. */
+  #columnProperties(update: docs_v1.Schema$UpdateTableColumnPropertiesRequest): void {
+    const table = this.#tableStarts().get(update.tableStartLocation!.index!);
+    if (table === undefined) throw new Error(`no table starts at ${update.tableStartLocation!.index}`);
+    const width = update.tableColumnProperties?.width?.magnitude;
+    if (width !== undefined && width !== null && width < 5) throw new Error("column width is less than 5 points");
+    const indices = update.columnIndices?.length ? update.columnIndices : table.columns.map((_, index) => index);
+    for (const index of indices) {
+      if (table.columns[index] === undefined) throw new Error(`no column ${index}`);
+      for (const field of (update.fields ?? "").split(",")) {
+        (table.columns[index] as Record<string, unknown>)[field] = structuredClone((update.tableColumnProperties as Record<string, unknown>)[field]);
+      }
+    }
+  }
+
+  /** Each table's column properties, for asserting the widths a write set. */
+  columnWidths(): (number | undefined)[][] {
+    return this.body.filter((elem): elem is Table => elem.kind === "t").map((table) =>
+      table.columns.map((column) => (column.widthType === "FIXED_WIDTH" ? column.width?.magnitude ?? undefined : undefined)));
+  }
+
+  /** US Letter with one-inch margins, the API's own shape; set to PAGELESS to model a pageless doc. */
+  documentStyle: docs_v1.Schema$DocumentStyle = {
+    pageSize: { width: { magnitude: 612, unit: "PT" }, height: { magnitude: 792, unit: "PT" } },
+    marginLeft: { magnitude: 72, unit: "PT" },
+    marginRight: { magnitude: 72, unit: "PT" },
+    documentFormat: { documentMode: "PAGES" },
+  };
 
   document(): docs_v1.Schema$Document {
     const content: docs_v1.Schema$StructuralElement[] = [{ startIndex: 0, endIndex: 1, sectionBreak: {} }];
@@ -308,7 +342,11 @@ export class FakeDocs {
           return { startIndex: rowStart, endIndex: pos, tableCells };
         });
         pos += 1;
-        into.push({ startIndex: tableStart, endIndex: pos, table: { rows: elem.rows.length, columns: elem.rows[0]?.length ?? 0, tableRows } });
+        into.push({
+          startIndex: tableStart,
+          endIndex: pos,
+          table: { rows: elem.rows.length, columns: elem.rows[0]?.length ?? 0, tableRows, tableStyle: { tableColumnProperties: structuredClone(elem.columns) } },
+        });
       }
       return pos;
     };
@@ -316,7 +354,7 @@ export class FakeDocs {
     return {
       documentId: this.documentId,
       revisionId: this.revisionId,
-      tabs: [{ tabProperties: { tabId: this.tabId }, documentTab: { body: { content }, lists: structuredClone(this.lists) }, childTabs: [] }],
+      tabs: [{ tabProperties: { tabId: this.tabId }, documentTab: { body: { content }, lists: structuredClone(this.lists), documentStyle: structuredClone(this.documentStyle) }, childTabs: [] }],
     };
   }
 }

@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { shorthandConfigDirectory } from "../config.js";
 import { GoogleApiDocsClient, type GoogleDocsApi } from "./docs-client.js";
-import { GoogleDocsNoteSink } from "./docs-sink.js";
+import { GoogleDocsNoteSink, type TabTitleStyle } from "./docs-sink.js";
 import { credentialsPath as defaultCredentialsPath, FileTokenProvider, readCredentials } from "./file-token-provider.js";
 
 /**
@@ -35,6 +35,25 @@ export type ResolveGoogleSinkOptions = Readonly<{
    * meeting" setting). Its first tab is the note's tab, so no tab is minted.
    */
   documentId?: string;
+  /**
+   * A shared document the host chose for this note in place of the credentials file's
+   * `document_id`, written exactly like that one: a new tab is minted for the note. The
+   * Shorthand app passes its daily or weekly doc, or the doc the last meeting went into
+   * when the user asks to continue there. Exclusive with `documentId`.
+   */
+  tabInDocumentId?: string;
+  /**
+   * With `tabInDocumentId`: nest the note's tab under the top-level tab of this title,
+   * made the first time it is needed. The Shorthand app's weekly doc passes the week
+   * ("Nov 30 – Dec 6") so each meeting is a child of its week.
+   */
+  parentTabTitle?: string;
+  /**
+   * How the agent's name for the meeting is prefixed when the tab is renamed: `date`
+   * (the default) gives "2026-11-30 - Title", `weekday` gives "Mon 11-30 - Title" for a
+   * tab that already sits under its week.
+   */
+  tabTitleStyle?: TabTitleStyle;
   capturesDirectory?: string;
   /** Test seam only; production always builds a GoogleApiDocsClient. */
   api?: GoogleDocsApi;
@@ -85,6 +104,7 @@ export async function resolveGoogleDocsSink(
       api,
       // A doc made for this one meeting is named by its file, which the host renames.
       renameTab: !ownDocument,
+      ...(options.tabTitleStyle === undefined ? {} : { tabTitleStyle: options.tabTitleStyle }),
       ...(options.startedAt === undefined ? {} : { startedAt: options.startedAt }),
       ...(options.onRenamed === undefined ? {} : { onRenamed: options.onRenamed }),
     }),
@@ -105,10 +125,12 @@ export async function resolveCaptureTarget(
   const credentials = await readCredentials(credsPath);
   if (!credentials.ok) return { ok: false, message: credentials.message };
 
-  const ownDocument = options.documentId !== undefined && options.documentId.trim().length > 0
-    ? options.documentId.trim()
-    : undefined;
-  const documentId = ownDocument ?? credentials.value.document_id;
+  const ownDocument = nonBlank(options.documentId);
+  const tabInDocument = nonBlank(options.tabInDocumentId);
+  if (ownDocument !== undefined && tabInDocument !== undefined) {
+    return { ok: false, message: "Give a meeting's own Google Doc or a doc to add its tab to, not both." };
+  }
+  const documentId = ownDocument ?? tabInDocument ?? credentials.value.document_id;
   if (documentId === undefined) {
     return { ok: false, message: "No Google Doc selected; connect your Google account and choose a target document, then retry." };
   }
@@ -130,7 +152,14 @@ export async function resolveCaptureTarget(
       tabId = first;
     } else {
       const title = basename(notePath, extname(notePath));
-      const minted = await api.addDocumentTab(documentId, title);
+      const parentTitle = tabInDocument === undefined ? undefined : nonBlank(options.parentTabTitle);
+      let parentTabId: string | undefined;
+      if (parentTitle !== undefined) {
+        const parent = await parentTab(api, documentId, parentTitle);
+        if (!parent.ok) return parent;
+        parentTabId = parent.tabId;
+      }
+      const minted = await api.addDocumentTab(documentId, title, parentTabId === undefined ? {} : { parentTabId });
       if (!minted.ok) return { ok: false, message: `Could not create a Google Docs tab: ${minted.error.message}` };
       tabId = minted.value.tabId;
     }
@@ -142,6 +171,30 @@ export async function resolveCaptureTarget(
     ok: true,
     target: { documentId, tabId: state.tabId, ownDocument: ownDocument !== undefined, api, statePath, state },
   };
+}
+
+/**
+ * The top-level tab named `title`, made when there is none. Found by name rather than a
+ * stored id so every meeting of the week finds it whichever process made it; a week tab
+ * the user renames simply gets a new one beside it.
+ */
+async function parentTab(
+  api: GoogleDocsApi,
+  documentId: string,
+  title: string,
+): Promise<Readonly<{ ok: true; tabId: string }> | Readonly<{ ok: false; message: string }>> {
+  const read = await api.getDocument(documentId);
+  if (!read.ok) return { ok: false, message: `Could not open the Google Doc: ${read.error.message}` };
+  const existing = read.value.tabs.find((tab) => tab.title === title && tab.tabId.length > 0);
+  if (existing !== undefined) return { ok: true, tabId: existing.tabId };
+  const minted = await api.addDocumentTab(documentId, title);
+  if (!minted.ok) return { ok: false, message: `Could not create the "${title}" tab: ${minted.error.message}` };
+  return { ok: true, tabId: minted.value.tabId };
+}
+
+function nonBlank(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed === undefined || trimmed.length === 0 ? undefined : trimmed;
 }
 
 export async function writeCaptureState(statePath: string, state: CaptureState): Promise<void> {

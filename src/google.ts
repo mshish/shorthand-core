@@ -5,7 +5,7 @@
  */
 
 export { GoogleDocsNoteSink, GOOGLE_DOCS_SCOPE } from "./google/docs-sink.js";
-export type { GoogleDocsNoteSinkOptions } from "./google/docs-sink.js";
+export type { GoogleDocsNoteSinkOptions, TabTitleStyle } from "./google/docs-sink.js";
 
 export { GoogleApiDocsClient } from "./google/docs-client.js";
 export type {

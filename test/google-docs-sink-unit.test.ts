@@ -460,4 +460,28 @@ describe("GoogleDocsNoteSink status lines and title", () => {
     expect(batches).toHaveLength(0);
     expect(names).toEqual(["2026-11-25 - Roadmap"]);
   });
+
+  test("the weekday style names a tab under its week by day, unpadded and without the year", async () => {
+    const { api, batches } = recordingApi();
+    // 03:30 UTC on Dec 1 is still Monday Nov 30 in New York: the zone decides the day.
+    const sink = new GoogleDocsNoteSink({
+      ...common,
+      api,
+      startedAt: new Date("2026-12-01T03:30:00Z"),
+      tabTitleStyle: "weekday",
+    });
+    await sink.setTitle("Snack pilot check-in");
+    expect(batches[0]!.requests[0]).toEqual({
+      updateDocumentTabProperties: { tabProperties: { tabId: "owned", title: "Mon 11-30 - Snack pilot check-in" }, fields: "title" },
+    });
+    const { api: api2, batches: batches2 } = recordingApi();
+    const early = new GoogleDocsNoteSink({
+      ...common,
+      api: api2,
+      startedAt: new Date("2027-01-04T15:00:00Z"),
+      tabTitleStyle: "weekday",
+    });
+    await early.setTitle("Planning");
+    expect(batches2[0]!.requests[0]!.updateDocumentTabProperties.tabProperties.title).toBe("Mon 1-4 - Planning");
+  });
 });

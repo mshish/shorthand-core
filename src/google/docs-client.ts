@@ -45,6 +45,8 @@ export type DocsTable = Readonly<{
 export type DocsBlock = DocsParagraph | DocsTable;
 export type DocsTab = Readonly<{
   tabId: string;
+  /** The tab's name as shown in the doc. Optional so test fakes need not set it. */
+  title?: string;
   bodyEndIndex: number;
   /** The tab's top-level blocks in order. Tables are here too, so a reader narrows with `"table" in block`. */
   paragraphs: readonly DocsBlock[];
@@ -207,8 +209,10 @@ function toDocsTab(tab: docs_v1.Schema$Tab): DocsTab {
   const lists = tab.documentTab?.lists ?? {};
   const bodyEndIndex = content.reduce((max, element) => Math.max(max, element.endIndex ?? 0), 0);
   const paragraphs = toDocsBlocks(content, lists);
+  const title = tab.tabProperties?.title;
   return {
     tabId: tab.tabProperties?.tabId ?? "",
+    ...(typeof title === "string" ? { title } : {}),
     bodyEndIndex,
     paragraphs,
     childTabs: (tab.childTabs ?? []).map(toDocsTab),

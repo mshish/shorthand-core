@@ -216,15 +216,42 @@ describe("GoogleDocsNoteSink.write", () => {
   });
 
   test.each([
-    [400, "stale"], [409, "stale"], [412, "stale"],
+    [409, "stale"], [412, "stale"],
   ])("httpStatus %d maps to write status %s", async (httpStatus, status) => {
-    // The real Google Docs API returns 400 (not 409/412) for a targetRevisionId
-    // conflict; see the "Concurrency" section of this feature's spec.
     const sink = new GoogleDocsNoteSink({
       documentId: "d1", tabId: "owned",
       api: fakeApi({ batchUpdate: async () => ({ ok: false, error: { httpStatus, message: "x" } }) }),
     });
     expect(await sink.write([{ heading: "Summary", markdown: "x" }], "rev1")).toEqual({ status: status as "stale" });
+  });
+
+  test("a 400 after the document moved on is stale", async () => {
+    // The real Google Docs API returns 400 (not 409/412) for a targetRevisionId
+    // conflict; see the "Concurrency" section of this feature's spec.
+    let reads = 0;
+    const sink = new GoogleDocsNoteSink({
+      documentId: "d1", tabId: "owned",
+      api: fakeApi({
+        getDocument: async () => ({
+          ok: true,
+          value: { revisionId: reads++ === 0 ? "rev1" : "rev9", tabs: [{ tabId: "owned", bodyEndIndex: 1, paragraphs: [], childTabs: [] }] },
+        }),
+        batchUpdate: async () => ({ ok: false, error: { httpStatus: 400, message: "x" } }),
+      }),
+    });
+    expect(await sink.write([{ heading: "Summary", markdown: "x" }], "rev1")).toEqual({ status: "stale" });
+  });
+
+  test("a 400 while the document is still at the same revision is the request's fault: an error, never stale", async () => {
+    // Retried as stale, the same malformed requests would be re-queued on every pass and never reported.
+    const sink = new GoogleDocsNoteSink({
+      documentId: "d1", tabId: "owned",
+      api: fakeApi({ batchUpdate: async () => ({ ok: false, error: { httpStatus: 400, message: "Invalid requests[3]" } }) }),
+    });
+    expect(await sink.write([{ heading: "Summary", markdown: "x" }], "rev1")).toMatchObject({
+      status: "error",
+      error: { code: "invalid-content", message: expect.stringContaining("Invalid requests[3]") },
+    });
   });
 
   test("httpStatus 429 maps to busy with retryAfterMs carried through", async () => {

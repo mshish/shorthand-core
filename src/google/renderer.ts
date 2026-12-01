@@ -1,4 +1,4 @@
-import { marked, type Token, type Tokens } from "marked";
+import { Marked, type Token, type TokenizerExtension, type Tokens } from "marked";
 import type { Section } from "../note/markers.js";
 
 /** The Docs list style a rendered list block gets. One block is one Docs list. */
@@ -14,6 +14,7 @@ export type StyleSpanKind =
   | { kind: "bold" }
   | { kind: "italic" }
   | { kind: "strikethrough" }
+  | { kind: "highlight" }
   | { kind: "link"; url: string }
   /** Small grey text, for the status lines above the notes. */
   | { kind: "muted" };
@@ -24,10 +25,60 @@ export type StyleSpan = Readonly<{
   style: StyleSpanKind;
 }>;
 
-export type RenderedSections = Readonly<{
+/**
+ * A date chip, written `@date(YYYY-MM-DD)`. It takes no characters in `text`: `at` is the
+ * offset the chip goes in front of, and Docs gives the chip one index of its own.
+ */
+export type DateMark = Readonly<{ at: number; date: string }>;
+
+/** Text with the styles and date chips placed in it. A table cell is one of these. */
+export type RenderedContent = Readonly<{
   text: string;
   spans: readonly StyleSpan[];
+  dates: readonly DateMark[];
 }>;
+
+/** The callout types the Docs sink can tell apart again on read-back, one fill colour each. */
+export type CalloutType = "summary" | "info" | "tip" | "success" | "warning" | "question";
+
+export type RgbColor = Readonly<{ red: number; green: number; blue: number }>;
+
+/**
+ * Light fills, distinct enough per type that read-back can map a cell's colour to the type.
+ * The colour is the only thing in the doc that says which callout a shaded box was.
+ */
+export const CALLOUT_FILLS: Readonly<Record<CalloutType, RgbColor>> = {
+  summary: { red: 0.91, green: 0.941, blue: 0.996 },
+  info: { red: 0.945, green: 0.953, blue: 0.957 },
+  tip: { red: 0.878, green: 0.969, blue: 0.98 },
+  success: { red: 0.902, green: 0.957, blue: 0.918 },
+  warning: { red: 0.996, green: 0.969, blue: 0.878 },
+  question: { red: 0.953, green: 0.91, blue: 0.992 },
+};
+
+/** Obsidian's other callout names, folded onto the six fills. Anything unknown is info. */
+const CALLOUT_ALIASES: Readonly<Record<string, CalloutType>> = {
+  abstract: "summary", tldr: "summary",
+  note: "info", todo: "info", quote: "info", cite: "info", example: "info",
+  hint: "tip", important: "tip",
+  check: "success", done: "success",
+  caution: "warning", attention: "warning", danger: "warning", error: "warning", failure: "warning",
+  fail: "warning", missing: "warning", bug: "warning",
+  help: "question", faq: "question",
+};
+
+/**
+ * A table, or a callout drawn as a shaded one-cell table. `at` is the offset of the empty
+ * paragraph that stands in for it in `text`: the table is inserted there in the first
+ * write, and its cells are filled in a second one (see `tab-writer.ts`).
+ */
+export type RenderedTable = Readonly<{
+  at: number;
+  rows: readonly (readonly RenderedContent[])[];
+  callout?: CalloutType;
+}>;
+
+export type RenderedSections = RenderedContent & Readonly<{ tables: readonly RenderedTable[] }>;
 
 /** Docs nests lists up to nine levels deep (nesting levels 0 to 8). */
 const MAX_LIST_DEPTH = 8;
@@ -36,7 +87,37 @@ const MAX_LIST_DEPTH = 8;
 export const OPEN_TASK_GLYPH = "☐ ";
 export const DONE_TASK_GLYPH = "☑ ";
 
-const CALLOUT_MARKER = /^\s*\[![^\]\n]+\][+-]?[ \t]*/;
+const CALLOUT_LINE = /^\s*\[!([^\]\n]+)\][+-]?[ \t]*(.*)$/;
+
+const highlightExtension: TokenizerExtension = {
+  name: "highlight",
+  level: "inline",
+  start: (src) => src.indexOf("=="),
+  tokenizer(src) {
+    const match = /^==(?=\S)([^=\n]*?\S)==/.exec(src);
+    if (match === null) return undefined;
+    return { type: "highlight", raw: match[0], text: match[1]!, tokens: this.lexer.inlineTokens(match[1]!) };
+  },
+  childTokens: ["tokens"],
+};
+
+const dateExtension: TokenizerExtension = {
+  name: "date",
+  level: "inline",
+  start: (src) => src.indexOf("@date("),
+  tokenizer(src) {
+    const match = /^@date\((\d{4}-\d{2}-\d{2})\)/.exec(src);
+    if (match === null || !isCalendarDate(match[1]!)) return undefined;
+    return { type: "date", raw: match[0], date: match[1]! };
+  },
+};
+
+/**
+ * Its own instance, never the shared `marked`: `==highlight==` and `@date(...)` are this
+ * renderer's syntax, and registering them globally would change how every other caller of
+ * `marked` in the process lexes Markdown.
+ */
+const docsMarked = new Marked({ extensions: [highlightExtension, dateExtension] });
 
 /**
  * Renders a Section[] (the same {heading, markdown} shape the Markdown sink
@@ -47,13 +128,13 @@ const CALLOUT_MARKER = /^\s*\[![^\]\n]+\][+-]?[ \t]*/;
  * Supported Markdown, matching the Google Docs presentation the prompt asks for
  * (`GOOGLE_DOCS_PRESENTATION` in `src/agent/contract.ts`): paragraphs, bulleted,
  * numbered and nested lists, task lists (a list of only tasks becomes a Docs
- * checklist, and a done task is struck through), level-three headings, and
- * bold, italic, strikethrough and link runs.
+ * checklist, and a done task is struck through), level-three headings, tables,
+ * Obsidian callouts (a shaded one-cell table), bold, italic, strikethrough,
+ * `==highlight==` and link runs, and `@date(YYYY-MM-DD)` date chips.
  *
  * Anything else an LLM-produced Section.markdown may contain is degraded rather
- * than thrown on: a blockquote or Obsidian callout keeps its text without the
- * `[!type]` marker, a table becomes a list of rows, code keeps its text, and
- * `==highlight==` and `[[wikilink]]` lose their markers.
+ * than thrown on: a plain blockquote keeps its text, a table inside a callout
+ * becomes a list of rows, code keeps its text, and `[[wikilink]]` loses its markers.
  */
 export function renderSections(
   sections: readonly Section[],
@@ -63,10 +144,10 @@ export function renderSections(
    */
   preamble: readonly string[] = [],
 ): RenderedSections {
-  const out = new Output();
+  const out = new Output(true);
   for (const line of preamble) {
     const start = out.length;
-    renderInline(marked.lexer(line).flatMap((token) => (token.type === "paragraph" ? (token as Tokens.Paragraph).tokens ?? [] : [])), out);
+    renderInline(inlineTokensOf(line), out);
     if (out.length === start) continue;
     out.spans.push({ start, end: out.length, style: { kind: "muted" } });
     out.append("\n");
@@ -76,26 +157,42 @@ export function renderSections(
     out.append(section.heading);
     out.spans.push({ start: headingStart, end: out.length, style: { kind: "heading", level: 2 } });
     out.append("\n");
-    renderBlocks(marked.lexer(section.markdown), out);
+    renderBlocks(docsMarked.lexer(section.markdown), out);
   }
-  return { text: out.text, spans: out.spans };
+  return out.result();
 }
 
 class Output {
   text = "";
   readonly spans: StyleSpan[] = [];
+  readonly dates: DateMark[] = [];
+  readonly tables: RenderedTable[] = [];
+  /** False inside a table cell or callout: this renderer keeps tables one level deep. */
+  constructor(readonly allowTables: boolean) {}
   get length(): number {
     return this.text.length;
   }
   append(chunk: string): void {
     this.text += chunk;
   }
-  /** Drops everything from `offset` on, with any span that started there. */
+  /** Drops everything from `offset` on, with any span, date or table that started there. */
   truncate(offset: number): void {
     this.text = this.text.slice(0, offset);
-    for (let index = this.spans.length - 1; index >= 0; index -= 1) {
-      if (this.spans[index]!.start >= offset) this.spans.splice(index, 1);
-    }
+    dropFrom(this.spans, (span) => span.start >= offset);
+    dropFrom(this.dates, (date) => date.at >= offset);
+    dropFrom(this.tables, (table) => table.at >= offset);
+  }
+  content(): RenderedContent {
+    return { text: this.text, spans: this.spans, dates: this.dates };
+  }
+  result(): RenderedSections {
+    return { ...this.content(), tables: this.tables };
+  }
+}
+
+function dropFrom<T>(list: T[], drop: (item: T) => boolean): void {
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    if (drop(list[index]!)) list.splice(index, 1);
   }
 }
 
@@ -123,11 +220,11 @@ function renderBlockToken(token: Token, out: Output): void {
       renderList(token as Tokens.List, out);
       return;
     case "blockquote":
-      // Obsidian callouts arrive as blockquotes; keep their content, drop the marker.
-      renderBlocks(marked.lexer((token as Tokens.Blockquote).text.replace(CALLOUT_MARKER, "")), out);
+      renderBlockquote(token as Tokens.Blockquote, out);
       return;
     case "table":
-      renderTable(token as Tokens.Table, out);
+      if (out.allowTables) renderTable(token as Tokens.Table, out);
+      else renderTableAsList(token as Tokens.Table, out);
       return;
     case "code":
       for (const line of (token as Tokens.Code).text.split("\n")) {
@@ -155,9 +252,60 @@ function renderBlockToken(token: Token, out: Output): void {
 
 function renderParagraph(tokens: readonly Token[] | undefined, out: Output): void {
   const start = out.length;
+  const datesBefore = out.dates.length;
   renderInline(tokens ?? [], out);
-  if (out.length === start) return;
+  if (out.length === start && out.dates.length === datesBefore) return;
   out.append("\n");
+}
+
+/**
+ * An Obsidian callout (`> [!warning] Title`) becomes a shaded one-cell table holding its
+ * title in bold and then its body. A plain blockquote, or a callout where a table cannot
+ * go, keeps its content as ordinary paragraphs.
+ */
+function renderBlockquote(quote: Tokens.Blockquote, out: Output): void {
+  const [firstLine = "", ...rest] = quote.text.split("\n");
+  const marker = CALLOUT_LINE.exec(firstLine);
+  if (marker === null) {
+    renderBlocks(docsMarked.lexer(quote.text), out);
+    return;
+  }
+  const title = marker[2]!.trim();
+  const cell = new Output(false);
+  if (title.length > 0) {
+    const start = cell.length;
+    renderInline(inlineTokensOf(title), cell);
+    if (cell.length > start) {
+      cell.spans.push({ start, end: cell.length, style: { kind: "bold" } });
+      cell.append("\n");
+    }
+  }
+  renderBlocks(docsMarked.lexer(rest.join("\n")), cell);
+  if (cell.length === 0) return;
+  if (!out.allowTables) {
+    appendContent(out, cell.content());
+    return;
+  }
+  out.tables.push({ at: out.length, rows: [[cell.content()]], callout: calloutType(marker[1]!) });
+  out.append("\n");
+}
+
+export function calloutType(name: string): CalloutType {
+  const key = name.trim().toLowerCase();
+  if (Object.hasOwn(CALLOUT_FILLS, key)) return key as CalloutType;
+  return CALLOUT_ALIASES[key] ?? "info";
+}
+
+/** Copies rendered content into `out` at its current end, moving its spans and dates with it. */
+function appendContent(out: Output, content: RenderedContent): void {
+  const base = out.length;
+  out.append(content.text);
+  for (const span of content.spans) out.spans.push({ ...span, start: span.start + base, end: span.end + base });
+  for (const date of content.dates) out.dates.push({ ...date, at: date.at + base });
+}
+
+function inlineTokensOf(markdown: string): Token[] {
+  return docsMarked.lexer(markdown).flatMap((token) => (token.type === "paragraph" ? (token as Tokens.Paragraph).tokens ?? [] : []));
 }
 
 function renderList(list: Tokens.List, out: Output): void {
@@ -187,15 +335,16 @@ function renderListItems(
     out.append("\t".repeat(Math.min(depth, MAX_LIST_DEPTH)));
     const contentStart = out.length;
     if (item.task && !checklist) out.append(item.checked ? DONE_TASK_GLYPH : OPEN_TASK_GLYPH);
+    const datesBefore = out.dates.length;
     renderInline(inlineTokens, out);
-    if (out.length === contentStart) {
+    if (out.length === contentStart && out.dates.length === datesBefore) {
       // An empty item (a stray "* " line) must not leave a paragraph of only
       // tabs: it would be an empty bullet. Its nested lists still render.
       out.truncate(lineStart);
     } else {
       // Docs draws a ticked checkbox struck through; the API cannot tick the
       // box itself, so a done task is struck through to say the same.
-      if (item.task && item.checked && checklist) {
+      if (item.task && item.checked && checklist && out.length > contentStart) {
         out.spans.push({ start: contentStart, end: out.length, style: { kind: "strikethrough" } });
       }
       out.append("\n");
@@ -204,8 +353,24 @@ function renderListItems(
   }
 }
 
-/** A table becomes a bulleted list with one item per row: "**Header:** cell; ...". */
+/** A Markdown table becomes a Docs table, its header row in bold. */
 function renderTable(table: Tokens.Table, out: Output): void {
+  const cell = (tokens: readonly Token[], header: boolean): RenderedContent => {
+    const content = new Output(false);
+    renderInline(tokens, content);
+    if (header && content.length > 0) content.spans.push({ start: 0, end: content.length, style: { kind: "bold" } });
+    return content.content();
+  };
+  const rows = [
+    table.header.map((header) => cell(header.tokens, true)),
+    ...table.rows.map((row) => table.header.map((_, index) => cell(row[index]?.tokens ?? [], false))),
+  ];
+  out.tables.push({ at: out.length, rows });
+  out.append("\n");
+}
+
+/** Where a table cannot go (inside a callout): a bulleted list, one item per row, "**Header:** cell; ...". */
+function renderTableAsList(table: Tokens.Table, out: Output): void {
   const start = out.length;
   for (const row of table.rows) {
     const lineStart = out.length;
@@ -268,6 +433,7 @@ const STYLED_INLINE: Readonly<Record<string, StyleSpanKind>> = {
   strong: { kind: "bold" },
   em: { kind: "italic" },
   del: { kind: "strikethrough" },
+  highlight: { kind: "highlight" },
 };
 
 function renderInline(tokens: readonly Token[], out: Output): void {
@@ -277,6 +443,8 @@ function renderInline(tokens: readonly Token[], out: Output): void {
       const start = out.length;
       renderInline((token as Tokens.Strong | Tokens.Em | Tokens.Del).tokens, out);
       if (out.length > start) out.spans.push({ start, end: out.length, style: styled });
+    } else if (token.type === "date") {
+      out.dates.push({ at: out.length, date: (token as Tokens.Generic).date as string });
     } else if (token.type === "link") {
       const link = token as Tokens.Link;
       const start = out.length;
@@ -301,7 +469,7 @@ function renderInline(tokens: readonly Token[], out: Output): void {
   }
 }
 
-/** Drops Obsidian-only inline markers: `==highlight==` and `[[wikilink|alias]]`. */
+/** Drops Obsidian-only inline markers: a stray `==highlight==` the lexer left as text, and `[[wikilink|alias]]`. */
 function cleanText(text: string): string {
   return text
     .replace(/==([^=\n]+)==/g, "$1")
@@ -313,4 +481,11 @@ function inlineFallbackText(token: Token): string {
   const text = (token as { text?: unknown }).text;
   if (typeof text === "string") return text;
   return token.raw.replace(/[*_`>#|~[\]()!]/g, "").trim();
+}
+
+/** True for a real day: `@date(2026-02-30)` stays text rather than becoming a wrong chip. */
+function isCalendarDate(value: string): boolean {
+  const [year, month, day] = value.split("-").map(Number) as [number, number, number];
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { AI_BLOCK_END, type Section } from "../src/note/markers.js";
 import {
   MAX_MEETING_TITLE_CHARACTERS,
@@ -350,15 +351,30 @@ describe("enhancement system prompt", () => {
     for (const mode of ["meeting", "assisted-notes"] as const) {
       const docs = defaultEditorialGuidance(mode, "google-docs");
       expect(docs).toContain("Google Docs presentation");
-      expect(docs).toContain("never use tables, callouts");
+      expect(docs).toContain("never use plain blockquotes, code blocks");
       expect(docs).toContain("`* [ ]`");
+      expect(docs).toContain("compact Markdown table");
+      expect(docs).toContain("[!warning]");
+      expect(docs).toContain("`==highlighting==`");
+      expect(docs).toContain("`@date(YYYY-MM-DD)`");
+      expect(docs).toContain("the next meeting");
       expect(docs).not.toContain("Obsidian presentation");
-      expect(docs).not.toContain("[!summary]");
-      expect(docs).not.toContain("compact Markdown table");
       expect(defaultEditorialGuidance(mode, "obsidian")).toContain("Obsidian presentation");
+      expect(defaultEditorialGuidance(mode, "obsidian")).not.toContain("@date(");
     }
+    expect(defaultEditorialGuidance("assisted-notes", "google-docs")).toContain("tables for meaningful comparisons or frameworks, callouts for");
+    expect(defaultEditorialGuidance("meeting", "google-docs")).toContain("checklist, table, or callout");
     expect(defaultEditorialGuidance("meeting")).toBe(DEFAULT_MEETING_EDITORIAL_GUIDANCE);
     expect(defaultEditorialGuidance("assisted-notes")).toBe(DEFAULT_ASSISTED_NOTES_EDITORIAL_GUIDANCE);
+  });
+
+  test("the Obsidian guidance is byte-for-byte what it was before Google Docs formatting grew", () => {
+    // Pinned by hash: the Docs presentation shares its constants and composition with the
+    // Obsidian one, and a Docs-side edit must never change what an Obsidian user's model reads.
+    // Change these only for a deliberate Obsidian prompt change.
+    const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+    expect(sha256(defaultEditorialGuidance("meeting", "obsidian"))).toBe("f1b9c0f432996926f7391b790652248d6b5b596ea84fecb4f35d2cf6263d10ea");
+    expect(sha256(defaultEditorialGuidance("assisted-notes", "obsidian"))).toBe("d8f79e94ad8ca6208a53c456ace060336d7f8efc30cbe5a158d665579ce9fc8f");
   });
 
   test("both halves reach the package entry point, since Phase B seeds a setting from the guidance", async () => {

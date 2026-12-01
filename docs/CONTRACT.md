@@ -251,8 +251,10 @@ Says which Markdown the target can show, and so which presentation half the defa
 prompt gives the agent (`defaultEditorialGuidance(mode, format)`). `"obsidian"`, the default when
 the field is absent, asks for Obsidian-flavoured Markdown: tables, callouts, highlights.
 `"google-docs"` asks only for what `GoogleDocsNoteSink`'s renderer converts to native Docs
-formatting: bulleted, numbered and nested lists, checklists, level-three headings, bold, italic,
-strikethrough, and links. A sink whose target renders some other subset should pick the format
+formatting: bulleted, numbered and nested lists, checklists, level-three headings, tables,
+callouts (drawn as a shaded one-cell table), bold, italic, strikethrough, highlights, links, and
+date chips, written `@date(YYYY-MM-DD)`, a syntax only this format uses. A sink whose target
+renders some other subset should pick the format
 whose prompt asks for no more than it can show. A user's own guidance replaces the whole editorial
 half, so this field changes nothing when one is set.
 

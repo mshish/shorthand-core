@@ -1,6 +1,6 @@
-import { renderSections } from "./renderer.js";
-import { buildWriteRequests } from "./requests.js";
-import type { DocsApiError, DocsParagraph, DocsTab, GoogleDocsApi } from "./docs-client.js";
+import { CALLOUT_FILLS, renderSections, type CalloutType, type RenderedSections, type RgbColor } from "./renderer.js";
+import { findTab, writeTab, type TabWriteResult } from "./tab-writer.js";
+import type { DocsApiError, DocsBlock, DocsParagraph, DocsTab, DocsTable, GoogleDocsApi } from "./docs-client.js";
 import type { Section } from "../note/markers.js";
 import {
   busySinkError,
@@ -135,34 +135,31 @@ export class GoogleDocsNoteSink implements NoteSink {
       return { status: "error", error: sinkError("invalid-content", "Section heading must not be empty") };
     }
     const read = await this.#api.getDocument(this.#documentId);
-    if (!read.ok) return writeErrorFor(read.error);
+    if (!read.ok) return writeErrorFor({ ok: false, error: read.error, rejected: false });
     const tab = findTab(read.value.tabs, this.#tabId);
     if (tab === undefined) {
       return { status: "error", error: sinkError("invalid-target", `Tab ${this.#tabId} not found in document ${this.#documentId}`) };
     }
-    const { text } = renderSections(sections);
     // Stale outranks equality (docs/CONTRACT.md §2.2): only short-circuit to
     // "unchanged" when the caller's revision still matches what's stored now.
     // Comparing both sides through the same renderer means the lossy Docs
     // round-trip (parseTabToSections drops markdown syntax) never causes a
     // false "changed" — whatever fidelity is lost is lost identically on both
-    // operands. This compares .text only, not .spans: a revision that changes
+    // operands. This compares content, not .spans: a revision that changes
     // only inline styling (e.g. adding **bold** around text that renders the
     // same) is indistinguishable here and reports unchanged. That's the same
     // lossy round-trip as Ruling 2 (parseTabToSections can't recover prior
     // styling to compare against), not a separate gap.
-    if (read.value.revisionId === expectedRevision && text === renderSections(parseTabToSections(tab)).text) {
+    if (read.value.revisionId === expectedRevision && contentKey(renderSections(sections)) === contentKey(renderSections(parseTabToSections(tab)))) {
       return { status: "unchanged", revision: read.value.revisionId };
     }
     // The notes changed, so the status line's "Updated" time moves with them. The
     // comparison above leaves the status lines out, so a pass that changes nothing
     // never rewrites the tab just to move the time.
     if (this.#status?.state === "running") this.#status = { state: "running", updatedAt: this.#now() };
-    const rendered = renderSections(sections, this.#preamble());
-    const requests = buildWriteRequests({ tabId: this.#tabId, bodyEndIndex: tab.bodyEndIndex, ...rendered });
-    const result = await this.#api.batchUpdate(this.#documentId, requests, expectedRevision);
-    if (!result.ok) return writeErrorFor(result.error);
-    return { status: "written", revision: result.value.revisionId };
+    const result = await this.#writeTab(tab, renderSections(sections, this.#preamble()), expectedRevision);
+    if (!result.ok) return writeErrorFor(result);
+    return { status: "written", revision: result.revisionId ?? expectedRevision };
   }
 
   /**
@@ -174,10 +171,19 @@ export class GoogleDocsNoteSink implements NoteSink {
     if (!read.ok) throw new Error(read.error.message);
     const tab = findTab(read.value.tabs, this.#tabId);
     if (tab === undefined) throw new Error(`Tab ${this.#tabId} not found in document ${this.#documentId}`);
-    const rendered = renderSections(parseTabToSections(tab), this.#preamble());
-    const requests = buildWriteRequests({ tabId: this.#tabId, bodyEndIndex: tab.bodyEndIndex, ...rendered });
-    const result = await this.#api.batchUpdate(this.#documentId, requests, read.value.revisionId);
+    const result = await this.#writeTab(tab, renderSections(parseTabToSections(tab), this.#preamble()), read.value.revisionId);
     if (!result.ok) throw new Error(result.error.message);
+  }
+
+  #writeTab(tab: DocsTab, rendered: RenderedSections, revision: string): Promise<TabWriteResult> {
+    return writeTab({
+      api: this.#api,
+      documentId: this.#documentId,
+      tabId: this.#tabId,
+      bodyEndIndex: tab.bodyEndIndex,
+      rendered,
+      revision,
+    });
   }
 
   #preamble(): readonly string[] {
@@ -241,55 +247,113 @@ function formatDuration(milliseconds: number): string {
 }
 
 /**
+ * Everything a write puts in the tab except inline styling: the text, where the date chips
+ * fall, and each table's cells. Two renders with the same key leave the same content.
+ */
+function contentKey(rendered: RenderedSections): string {
+  const plain = (content: { text: string; dates: readonly { at: number; date: string }[] }) => [content.text, content.dates];
+  return JSON.stringify([
+    ...plain(rendered),
+    rendered.tables.map((table) => [table.at, table.callout ?? null, table.rows.map((row) => row.map(plain))]),
+  ]);
+}
+
+/**
  * Reconstructs the sections from what read() saw, as Markdown in the subset
  * `renderer.ts` writes: level-one and level-two headings start sections,
- * level-three headings stay inside them, and lists keep their nesting, kind and
- * ticked state, and paragraphs their bold, italic, strikethrough and link runs.
- * The agent revises these on its next pass, so a list that came back as plain
- * bullets would lose its checklist or numbering one pass later.
- *
- * Blocks are separated by a blank line and list items by a single newline, so
- * a paragraph after a list never reads as a continuation of its last item.
+ * level-three headings stay inside them, lists keep their nesting, kind and
+ * ticked state, paragraphs their bold, italic, strikethrough, highlight and link
+ * runs and their date chips, and tables and callouts come back as Markdown tables
+ * and `> [!type]` callouts. The agent revises these on its next pass, so anything
+ * that came back flattened would be lost one pass later, and the status-line
+ * rewrite at begin and finish would write the flattened version over the notes.
  */
 function parseTabToSections(tab: DocsTab): readonly Section[] {
   const sections: Section[] = [];
-  let current: { heading: string; markdown: string; lastWasList: boolean } | undefined;
+  let current: { heading: string; blocks: DocsBlock[] } | undefined;
   const flush = (): void => {
-    if (current !== undefined) sections.push({ heading: current.heading, markdown: current.markdown });
+    if (current !== undefined) sections.push({ heading: current.heading, markdown: blocksToMarkdown(current.blocks) });
   };
-  for (const paragraph of tab.paragraphs) {
-    if (paragraph.headingLevel === 1 || paragraph.headingLevel === 2) {
+  for (const block of tab.paragraphs) {
+    if (!("table" in block) && (block.headingLevel === 1 || block.headingLevel === 2)) {
       flush();
-      current = { heading: paragraph.text, markdown: "", lastWasList: false };
+      current = { heading: block.text, blocks: [] };
       continue;
     }
-    if (current === undefined) continue;
-    const content = paragraph.markdown ?? paragraph.text;
-    const isList = paragraph.bullet;
-    const line = paragraph.headingLevel === 3
-      ? `### ${content}`
-      : isList ? `${"    ".repeat(paragraph.nestingLevel ?? 0)}${listMarker(paragraph)}${content}` : content;
-    const separator = current.markdown.length === 0 ? "" : isList && current.lastWasList ? "\n" : "\n\n";
-    current.markdown += separator + line;
-    current.lastWasList = isList;
+    current?.blocks.push(block);
   }
   flush();
   return sections;
+}
+
+/**
+ * Blocks are separated by a blank line and list items by a single newline, so
+ * a paragraph after a list never reads as a continuation of its last item.
+ */
+function blocksToMarkdown(blocks: readonly DocsBlock[]): string {
+  let markdown = "";
+  let lastWasList = false;
+  for (const block of blocks) {
+    if ("table" in block) {
+      markdown += (markdown.length === 0 ? "" : "\n\n") + tableToMarkdown(block.table);
+      lastWasList = false;
+      continue;
+    }
+    const content = block.markdown ?? block.text;
+    const isList = block.bullet;
+    const line = block.headingLevel === 3
+      ? `### ${content}`
+      : isList ? `${"    ".repeat(block.nestingLevel ?? 0)}${listMarker(block)}${content}` : content;
+    const separator = markdown.length === 0 ? "" : isList && lastWasList ? "\n" : "\n\n";
+    markdown += separator + line;
+    lastWasList = isList;
+  }
+  return markdown;
+}
+
+/** A shaded one-cell table is a callout; any other table is a Markdown table, header row first. */
+function tableToMarkdown(table: DocsTable["table"]): string {
+  const only = table.rows.length === 1 && table.rows[0]!.length === 1 ? table.rows[0]![0]! : undefined;
+  const callout = only?.fill === undefined ? undefined : calloutOfFill(only.fill);
+  if (only !== undefined && callout !== undefined) {
+    const body = blocksToMarkdown(only.paragraphs).split("\n").map((line) => (line.length === 0 ? ">" : `> ${line}`));
+    return [`> [!${callout}]`, ...body].join("\n");
+  }
+  const columns = Math.max(1, ...table.rows.map((row) => row.length));
+  const line = (cells: readonly string[]) => `| ${Array.from({ length: columns }, (_, index) => cells[index] ?? "").join(" | ")} |`;
+  const [header = [], ...rows] = table.rows;
+  return [
+    // The renderer bolds the header row itself, so it reads back without the markers.
+    line(header.map((cell) => cellMarkdown(cell.paragraphs, true))),
+    line(Array.from({ length: columns }, () => "---")),
+    ...rows.map((row) => line(row.map((cell) => cellMarkdown(cell.paragraphs, false)))),
+  ].join("\n");
+}
+
+function cellMarkdown(paragraphs: readonly DocsParagraph[], header: boolean): string {
+  return paragraphs
+    .map((paragraph) => {
+      const markdown = paragraph.markdown ?? paragraph.text;
+      return header && markdown === `**${paragraph.text}**` ? paragraph.text : markdown;
+    })
+    .join(" ")
+    .replace(/\|/g, "\\|");
+}
+
+/** The callout whose fill is nearest, if any is close: Docs may round the colour it stores. */
+function calloutOfFill(fill: RgbColor): CalloutType | undefined {
+  let best: { type: CalloutType; distance: number } | undefined;
+  for (const [type, color] of Object.entries(CALLOUT_FILLS) as [CalloutType, RgbColor][]) {
+    const distance = Math.max(Math.abs(color.red - fill.red), Math.abs(color.green - fill.green), Math.abs(color.blue - fill.blue));
+    if (distance <= 0.01 && (best === undefined || distance < best.distance)) best = { type, distance };
+  }
+  return best?.type;
 }
 
 function listMarker(paragraph: DocsParagraph): string {
   if (paragraph.listKind === "numbered") return "1. ";
   if (paragraph.listKind === "checkbox") return paragraph.checked === true ? "* [x] " : "* [ ] ";
   return "* ";
-}
-
-function findTab(tabs: readonly DocsTab[], tabId: string): DocsTab | undefined {
-  for (const tab of tabs) {
-    if (tab.tabId === tabId) return tab;
-    const found = findTab(tab.childTabs, tabId);
-    if (found !== undefined) return found;
-  }
-  return undefined;
 }
 
 function readErrorFor(error: DocsApiError): SinkError {
@@ -302,14 +366,17 @@ function readErrorFor(error: DocsApiError): SinkError {
   return sinkError("transport", error.message, error.cause);
 }
 
-function writeErrorFor(error: DocsApiError): SinkWriteResult {
+function writeErrorFor(failure: Extract<TabWriteResult, { ok: false }>): SinkWriteResult {
+  const { error } = failure;
   // The real Google Docs API returns 400 (not 409/412) for a targetRevisionId
   // conflict (see Schema$WriteControl's doc comment in the googleapis types,
   // and this feature's spec's "Concurrency" section: "Treat the resulting 400
-  // ... as an expected, retryable condition"). 400 is technically overloaded
-  // with "malformed request" too, but buildWriteRequests is the sole source of
-  // requests here, so a malformed request would be a bug worth surfacing as a
-  // retry-then-fail rather than a special case.
+  // ... as an expected, retryable condition"). 400 also means a malformed
+  // request, which `writeTab` tells apart by re-reading the revision: retried as
+  // stale, the same bad requests would be re-queued on every pass, never reported.
+  if (failure.rejected) {
+    return { status: "error", error: sinkError("invalid-content", `Google Docs rejected the update: ${error.message}`, error.cause) };
+  }
   if (error.httpStatus === 409 || error.httpStatus === 412 || error.httpStatus === 400) return { status: "stale" };
   // See the matching comment in readErrorFor: 503 is treated identically to 429.
   if (error.httpStatus === 429 || error.httpStatus === 503) {

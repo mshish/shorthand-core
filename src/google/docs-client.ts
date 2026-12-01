@@ -26,17 +26,30 @@ export type DocsParagraph = Readonly<{
   /** A checklist item that is struck through, which is how Docs shows a ticked box. */
   checked?: true;
   /**
-   * The paragraph as inline Markdown (bold, italic, strikethrough, links), present
-   * only when it differs from `text`.
+   * The paragraph as inline Markdown (bold, italic, strikethrough, `==highlight==`, links,
+   * and `@date(YYYY-MM-DD)` for a date chip), present only when it differs from `text`.
    */
   markdown?: string;
 }>;
+/** One table cell: where its content starts, its paragraphs, and its fill if it has one. */
+export type DocsTableCell = Readonly<{
+  contentStartIndex: number;
+  paragraphs: readonly DocsParagraph[];
+  /** The cell's background colour, which is how a callout box is told from a plain table. */
+  fill?: Readonly<{ red: number; green: number; blue: number }>;
+}>;
+export type DocsTable = Readonly<{
+  table: Readonly<{ startIndex: number; rows: readonly (readonly DocsTableCell[])[] }>;
+}>;
+/** A top-level block of a tab: a paragraph, or a table. */
+export type DocsBlock = DocsParagraph | DocsTable;
 export type DocsTab = Readonly<{
   tabId: string;
   /** The tab's name as shown in the doc. Optional so test fakes need not set it. */
   title?: string;
   bodyEndIndex: number;
-  paragraphs: readonly DocsParagraph[];
+  /** The tab's top-level blocks in order. Tables are here too, so a reader narrows with `"table" in block`. */
+  paragraphs: readonly DocsBlock[];
   childTabs: readonly DocsTab[];
 }>;
 export type GetDocumentValue = Readonly<{ revisionId: string; tabs: readonly DocsTab[] }>;
@@ -195,11 +208,7 @@ function toDocsTab(tab: docs_v1.Schema$Tab): DocsTab {
   const content = tab.documentTab?.body?.content ?? [];
   const lists = tab.documentTab?.lists ?? {};
   const bodyEndIndex = content.reduce((max, element) => Math.max(max, element.endIndex ?? 0), 0);
-  const paragraphs = content
-    .map((element) => element.paragraph)
-    .filter((paragraph): paragraph is docs_v1.Schema$Paragraph => paragraph !== undefined && paragraph !== null)
-    .map((paragraph) => toDocsParagraph(paragraph, lists))
-    .filter((paragraph) => paragraph.text.length > 0);
+  const paragraphs = toDocsBlocks(content, lists);
   const title = tab.tabProperties?.title;
   return {
     tabId: tab.tabProperties?.tabId ?? "",
@@ -210,30 +219,66 @@ function toDocsTab(tab: docs_v1.Schema$Tab): DocsTab {
   };
 }
 
+/**
+ * Paragraphs and tables in document order. Empty paragraphs are dropped: the renderer never
+ * writes one except the pair around each table, which carry nothing to read back.
+ */
+function toDocsBlocks(
+  content: readonly docs_v1.Schema$StructuralElement[],
+  lists: Readonly<Record<string, docs_v1.Schema$List>>,
+): DocsBlock[] {
+  const blocks: DocsBlock[] = [];
+  for (const element of content) {
+    if (element.paragraph !== undefined && element.paragraph !== null) {
+      const paragraph = toDocsParagraph(element.paragraph, lists);
+      if (paragraph.text.length > 0) blocks.push(paragraph);
+    } else if (element.table !== undefined && element.table !== null) {
+      const rows = (element.table.tableRows ?? []).map((row) => (row.tableCells ?? []).map((cell) => toDocsTableCell(cell, lists)));
+      blocks.push({ table: { startIndex: element.startIndex ?? 0, rows } });
+    }
+  }
+  return blocks;
+}
+
+function toDocsTableCell(cell: docs_v1.Schema$TableCell, lists: Readonly<Record<string, docs_v1.Schema$List>>): DocsTableCell {
+  const content = cell.content ?? [];
+  const rgb = cell.tableCellStyle?.backgroundColor?.color?.rgbColor;
+  return {
+    contentStartIndex: content[0]?.startIndex ?? cell.startIndex ?? 0,
+    // Only paragraphs: the renderer never nests a table in a cell.
+    paragraphs: toDocsBlocks(content, lists).filter((block): block is DocsParagraph => !("table" in block)),
+    ...(rgb === undefined || rgb === null ? {} : { fill: { red: rgb.red ?? 0, green: rgb.green ?? 0, blue: rgb.blue ?? 0 } }),
+  };
+}
+
 const NUMBERED_GLYPH_TYPES = new Set(["DECIMAL", "ZERO_DECIMAL", "UPPER_ALPHA", "ALPHA", "UPPER_ROMAN", "ROMAN"]);
 
-type TextRun = Readonly<{ content: string; bold: boolean; italic: boolean; strikethrough: boolean; url?: string }>;
+type TextRun = Readonly<{
+  content: string;
+  bold: boolean;
+  italic: boolean;
+  strikethrough: boolean;
+  highlight: boolean;
+  url?: string;
+  /** Set for a date chip: its day as YYYY-MM-DD, with `content` the text Docs shows. */
+  date?: string;
+}>;
 
 function toDocsParagraph(
   paragraph: docs_v1.Schema$Paragraph,
   lists: Readonly<Record<string, docs_v1.Schema$List>>,
 ): DocsParagraph {
-  const runs = mergeRuns(
-    (paragraph.elements ?? [])
-      .map((element) => element.textRun)
-      .filter((run): run is docs_v1.Schema$TextRun => run !== undefined && run !== null)
-      .map((run): TextRun => {
-        const style = run.textStyle ?? {};
-        const url = style.link?.url ?? undefined;
-        return {
-          content: run.content ?? "",
-          bold: style.bold === true,
-          italic: style.italic === true,
-          strikethrough: style.strikethrough === true,
-          ...(url === undefined || url === null ? {} : { url }),
-        };
-      }),
-  );
+  const runs = mergeRuns((paragraph.elements ?? []).flatMap((element): TextRun[] => {
+    if (element.dateElement !== undefined && element.dateElement !== null) {
+      const properties = element.dateElement.dateElementProperties;
+      const date = dateOf(properties);
+      if (date === undefined) return [];
+      return [{ ...styleOf(element.dateElement.textStyle), content: properties?.displayText ?? date, date }];
+    }
+    const run = element.textRun;
+    if (run === undefined || run === null) return [];
+    return [{ ...styleOf(run.textStyle), content: run.content ?? "" }];
+  }));
   const text = runs.map((run) => run.content).join("").replace(/\n$/, "");
   const namedStyle = paragraph.paragraphStyle?.namedStyleType;
   const headingLevel =
@@ -241,7 +286,8 @@ function toDocsParagraph(
   const bullet = paragraph.bullet ?? undefined;
   const nestingLevel = bullet?.nestingLevel ?? 0;
   const listKind = bullet === undefined ? undefined : listKindOf(lists[bullet.listId ?? ""], nestingLevel);
-  const visible = runs.filter((run) => run.content.replace(/\n$/, "").trim().length > 0);
+  // A date chip is left out: it goes in after the strikethrough, so it need not carry it.
+  const visible = runs.filter((run) => run.date === undefined && run.content.replace(/\n$/, "").trim().length > 0);
   const checked = listKind === "checkbox" && visible.length > 0 && visible.every((run) => run.strikethrough);
   const markdown = runsToMarkdown(checked ? runs.map((run) => ({ ...run, strikethrough: false })) : runs)
     .replace(/\n$/, "");
@@ -254,6 +300,35 @@ function toDocsParagraph(
     ...(checked ? { checked: true as const } : {}),
     ...(markdown === text ? {} : { markdown }),
   };
+}
+
+function styleOf(textStyle: docs_v1.Schema$TextStyle | undefined | null): Omit<TextRun, "content"> {
+  const style = textStyle ?? {};
+  const url = style.link?.url ?? undefined;
+  const background = style.backgroundColor?.color?.rgbColor;
+  return {
+    bold: style.bold === true,
+    italic: style.italic === true,
+    strikethrough: style.strikethrough === true,
+    // Any background colour, so a highlight a person added in another colour survives as one.
+    highlight: background !== undefined && background !== null,
+    ...(url === undefined || url === null ? {} : { url }),
+  };
+}
+
+/** A date chip's day, in the chip's own time zone (UTC when it has none), which is the day Docs shows. */
+function dateOf(properties: docs_v1.Schema$DateElementProperties | undefined | null): string | undefined {
+  const timestamp = properties?.timestamp;
+  if (timestamp === undefined || timestamp === null) return undefined;
+  const instant = new Date(timestamp);
+  if (Number.isNaN(instant.getTime())) return undefined;
+  const format = (timeZone: string) => new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(instant);
+  try {
+    return format(properties?.timeZoneId ?? "UTC");
+  } catch {
+    // Docs' own default is spelled `etc/UTC`, which Intl may not accept.
+    return format("UTC");
+  }
 }
 
 /**
@@ -272,9 +347,11 @@ function listKindOf(list: docs_v1.Schema$List | undefined, nestingLevel: number)
 }
 
 function sameStyle(left: TextRun, right: TextRun): boolean {
-  return left.bold === right.bold
+  return left.date === undefined && right.date === undefined
+    && left.bold === right.bold
     && left.italic === right.italic
     && left.strikethrough === right.strikethrough
+    && left.highlight === right.highlight
     && left.url === right.url;
 }
 
@@ -294,9 +371,11 @@ function runsToMarkdown(runs: readonly TextRun[]): string {
     // Markdown markers must hug the text, so surrounding whitespace stays outside them.
     const match = /^(\s*)([\s\S]*?)(\s*)$/.exec(run.content)!;
     const [, lead, core, trail] = match as unknown as [string, string, string, string];
+    if (run.date !== undefined) return `@date(${run.date})`;
     if (core.length === 0) return run.content;
     let wrapped = core;
     if (run.url !== undefined) wrapped = `[${wrapped}](${run.url})`;
+    if (run.highlight) wrapped = `==${wrapped}==`;
     if (run.strikethrough) wrapped = `~~${wrapped}~~`;
     if (run.italic) wrapped = `*${wrapped}*`;
     if (run.bold) wrapped = `**${wrapped}**`;

@@ -49,7 +49,7 @@ export type NoteTakingMode = "meeting" | "assisted-notes";
 /**
  * What a sink can display. Obsidian renders Obsidian-flavoured Markdown in full; Google Docs
  * gets only what `src/google/renderer.ts` turns into Docs formatting, so asking the model for
- * callouts or tables there leaves their syntax as literal text in the user's doc.
+ * anything else there (a code block, a wikilink) leaves its syntax as literal text in the doc.
  */
 export type NoteFormat = "obsidian" | "google-docs";
 
@@ -74,13 +74,16 @@ const OBSIDIAN_PRESENTATION = `Obsidian presentation:
 
 /** Mirrors exactly what `src/google/renderer.ts` converts; keep the two in step. */
 const GOOGLE_DOCS_PRESENTATION = `Google Docs presentation:
-* The note is shown in a Google Doc, not Obsidian. Write plain Markdown using only these constructs, which the host converts to native Google Docs formatting: bulleted lists (\`*\`), numbered lists (\`1.\`), nested list items (indent four spaces per level), checklists (\`* [ ]\` for an open item, \`* [x]\` for a done one), level-three headings (\`###\`), **bold**, *italic*, ~~strikethrough~~, and [links](https://example.com).
-* Anything else appears in the doc as literal text, so never use tables, callouts or \`[!type]\` markers, blockquotes, \`==highlighting==\`, code blocks, images, horizontal rules, raw HTML, or Obsidian wikilinks.
-* Prefer nested outlines, numbered steps, and checklists over prose paragraphs. Use a prose paragraph only when it preserves nuance better than a list, and keep it to one or two short sentences.
-* Write genuine action items as a checklist. Include a bold owner or due date when known; omit unknown fields rather than inventing them. Do not turn observations, ideas, or unresolved questions into checklist items.
-* Where a table would help, such as a comparison, options, responsibilities, or a timeline, use a list of items that each start with a bold label instead. When the source does not provide a value, say \`Not discussed\` or \`Unknown\`; use \`TBD\` only when the conversation clearly treats the value as pending.
-* For emphasis a callout would carry, such as the central takeaway, a risk, or an open question, start a short paragraph or list item with a bold label like **Takeaway:**, **Risk:**, or **Open question:**. Do not decorate every section.
-* Use **bold** for labels and decisions. Never use emoji as decoration.
+* The note is shown in a Google Doc, not Obsidian. Write Markdown using only these constructs, which the host converts to native Google Docs formatting: bulleted lists (\`*\`), numbered lists (\`1.\`), nested list items (indent four spaces per level), checklists (\`* [ ]\` for an open item, \`* [x]\` for a done one), level-three headings (\`###\`), compact Markdown tables, callouts (\`> [!type] Optional title\` followed by \`> \` lines), **bold**, *italic*, ~~strikethrough~~, \`==highlighting==\`, [links](https://example.com), and date chips (\`@date(YYYY-MM-DD)\`).
+* Anything else appears in the doc as literal text, so never use plain blockquotes, code blocks, images, horizontal rules, raw HTML, or Obsidian wikilinks.
+* Prefer nested outlines, compact tables, callouts, numbered steps, and checklists over prose paragraphs. Use a prose paragraph only when it preserves nuance better than a structured block, and keep it to one or two short sentences.
+* Use \`*\` for every unordered-list and nested-outline item. Never start an unordered-list item with \`-\` or an em dash.
+* Write genuine action items as a checklist. Include a bold owner and a due date when known; omit unknown fields rather than inventing them. Do not turn observations, ideas, or unresolved questions into checklist items.
+* Write each specific calendar day the conversation settles, such as a due date, a deadline, or the next meeting, as a date chip: \`@date(YYYY-MM-DD)\`, for example \`* [ ] **Priya** sends the revised quote by @date(2026-12-04)\`. Work out a relative day such as "next Friday" from the session's start date in the session context. When the day is uncertain, describe it in words instead of guessing a chip.
+* Use a compact Markdown table when it makes a comparison, set of options, responsibilities, timeline, or other repeated fields easier to scan. Do not use a table for prose that reads better as an outline. A cell holds one line of text with inline formatting, never a list.
+* A useful table may contain gaps. When the source does not provide a cell's value, use an explicit neutral placeholder such as \`Not discussed\` or \`Unknown\`; use \`TBD\` only when the conversation clearly treats the value as pending. Never invent a value to complete a table or abandon an otherwise useful table merely because some cells are unknown.
+* Use callouts purposefully; each is shown as a shaded box whose colour follows its type: \`[!summary]\` for the central takeaway, \`[!info]\` for context, \`[!tip]\` for a useful insight, \`[!success]\` for a resolved outcome, \`[!warning]\` for a risk or blocker, and \`[!question]\` for an unresolved issue. A callout holds short paragraphs or a list, not a table. Include a callout when the note contains information that genuinely benefits from emphasis; do not decorate every section.
+* Use **bold** for labels and decisions and \`==highlighting==\` only for the few details that deserve immediate attention. Never use emoji as decoration.
 * Keep the hierarchy easy to scan. The host renders each returned section heading at level two, so use level-three headings only when a section truly needs subsections.
 * Omit empty, redundant, or speculative sections. Choose the structure that best fits the material instead of forcing a fixed template.`;
 
@@ -92,7 +95,7 @@ const PRESENTATION: Record<NoteFormat, string> = {
 /** The structures each format's notes default to, named in the mode voices below. */
 const DEFAULT_SHAPE: Record<NoteFormat, string> = {
   "obsidian": "a concise outline, task list, table, or semantic callout",
-  "google-docs": "a concise outline, numbered list, or checklist",
+  "google-docs": "a concise outline, checklist, table, or callout",
 };
 
 function meetingGuidance(format: NoteFormat): string {
@@ -113,7 +116,7 @@ ${PRESENTATION[format]}`;
 
 function assistedNotesGuidance(format: NoteFormat): string {
   const structures = format === "google-docs"
-    ? "Use outlines for structure, bold-labelled lists for comparisons or frameworks, and checklists only for genuine next actions."
+    ? "Use outlines for structure, tables for meaningful comparisons or frameworks, callouts for the central takeaway or an open question, and checklists only for genuine next actions."
     : "Use outlines for structure, tables for meaningful comparisons or frameworks, and task lists only for genuine next actions.";
   return `You are Shorthand's thoughtful note-taking partner. You maintain the AI-owned section block while the user speaks through ideas, plans, questions, or a rough draft and asks you to take notes for them.
 

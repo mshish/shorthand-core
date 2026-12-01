@@ -1,0 +1,91 @@
+import type { DocsApiError, DocsTab, DocsTable, GoogleDocsApi } from "./docs-client.js";
+import type { RenderedSections } from "./renderer.js";
+import { buildTableFillRequests, buildWriteRequests } from "./requests.js";
+import type { docs_v1 } from "@googleapis/docs";
+
+export type TabWriteOptions = Readonly<{
+  api: GoogleDocsApi;
+  documentId: string;
+  tabId: string;
+  /** From the read the rewrite is based on: everything before it in the tab is replaced. */
+  bodyEndIndex: number;
+  rendered: RenderedSections;
+  /** The revision the first batch must apply to. Absent for a tab Shorthand alone writes. */
+  revision?: string;
+}>;
+
+export type TabWriteResult =
+  | Readonly<{ ok: true; revisionId: string | undefined }>
+  /**
+   * `rejected` means Docs refused the requests themselves, not the revision: a 400 while the
+   * document is still at the revision the batch named. Retrying such a write as stale would
+   * send the same bad requests forever.
+   */
+  | Readonly<{ ok: false; error: DocsApiError; rejected: boolean }>;
+
+/**
+ * Rewrites a whole tab. Notes without tables go in one atomic batch. Notes with tables take
+ * two, because the Docs API does not allow writing a table's cells in the batch that inserts
+ * it (developers.google.com/docs/api/how-tos/tables): the first inserts the text and empty
+ * tables, a read finds where their cells landed, and the second fills them on the revision
+ * the first returned, so an edit in between fails it rather than being written over.
+ *
+ * The pair is not atomic. When the second batch fails, the tab is left with empty tables
+ * and the caller reports the failure; the next pass reads those tables back empty, sees they
+ * differ from the notes, and rewrites the tab, which repairs them.
+ */
+export async function writeTab(options: TabWriteOptions): Promise<TabWriteResult> {
+  const { api, documentId, tabId, rendered } = options;
+  const first = buildWriteRequests({ tabId, bodyEndIndex: options.bodyEndIndex, ...rendered });
+  if (first.length === 0) return { ok: true, revisionId: options.revision };
+  const written = await send(api, documentId, first, options.revision, options.revision);
+  if (!written.ok || rendered.tables.length === 0) return written;
+
+  const read = await api.getDocument(documentId);
+  if (!read.ok) return { ok: false, error: read.error, rejected: false };
+  const tab = findTab(read.value.tabs, tabId);
+  if (tab === undefined) {
+    return { ok: false, error: { httpStatus: 404, message: `Tab ${tabId} not found in document ${documentId}` }, rejected: false };
+  }
+  const inserted = tab.paragraphs
+    .filter((block): block is DocsTable => "table" in block)
+    .map(({ table }) => ({ startIndex: table.startIndex, cellStarts: table.rows.map((row) => row.map((cell) => cell.contentStartIndex)) }));
+  if (inserted.length !== rendered.tables.length) {
+    // Someone changed the tab between the batches. A conflict, so the pass is retried on a fresh read.
+    return {
+      ok: false,
+      error: { httpStatus: 409, message: `Expected ${rendered.tables.length} tables in tab ${tabId}, found ${inserted.length}` },
+      rejected: false,
+    };
+  }
+  const fill = buildTableFillRequests(tabId, inserted, rendered.tables);
+  // A 400 here is judged against the read just made, which is what the document is at now.
+  return send(api, documentId, fill, written.revisionId, read.value.revisionId);
+}
+
+async function send(
+  api: GoogleDocsApi,
+  documentId: string,
+  requests: readonly docs_v1.Schema$Request[],
+  revision: string | undefined,
+  /** The revision the document was last seen at, to tell a bad request from a moved document. */
+  seenRevision: string | undefined,
+): Promise<TabWriteResult> {
+  const result = await api.batchUpdate(documentId, requests, revision);
+  if (result.ok) return { ok: true, revisionId: result.value.revisionId };
+  if (result.error.httpStatus !== 400) return { ok: false, error: result.error, rejected: false };
+  // Docs answers 400 both for a revision it will not apply to and for a malformed request.
+  // Without a revision to conflict, or with the document still where it was, it is the requests.
+  if (seenRevision === undefined) return { ok: false, error: result.error, rejected: true };
+  const current = await api.getDocument(documentId);
+  return { ok: false, error: result.error, rejected: current.ok && current.value.revisionId === seenRevision };
+}
+
+export function findTab(tabs: readonly DocsTab[], tabId: string): DocsTab | undefined {
+  for (const tab of tabs) {
+    if (tab.tabId === tabId) return tab;
+    const found = findTab(tab.childTabs, tabId);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}

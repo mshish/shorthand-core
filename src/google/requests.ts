@@ -1,5 +1,6 @@
 // See src/google/docs-client.ts for why this is the per-API package, not "googleapis".
 import type { docs_v1 } from "@googleapis/docs";
+import { tableColumnWidths } from "./table-widths.js";
 import { CALLOUT_FILLS, type DateMark, type ListPreset, type RenderedContent, type RenderedTable, type StyleSpan } from "./renderer.js";
 
 export type BuildWriteRequestsOptions = Readonly<{
@@ -83,14 +84,18 @@ export function buildWriteRequests(options: BuildWriteRequestsOptions): docs_v1.
 export type InsertedTable = Readonly<{ startIndex: number; cellStarts: readonly (readonly number[])[] }>;
 
 /**
- * The second batch: each table's cell contents, and a callout's fill. It works from the
- * last table back to the first, and within a table from the last cell back, so every
- * insertion only moves content no remaining request addresses.
+ * The second batch: each table's column widths, its cell contents, and a callout's fill. It
+ * works from the last table back to the first, and within a table from the last cell back,
+ * so every insertion only moves content no remaining request addresses. A table's widths
+ * and fill go before its own cells are written, while its start index is still the one read.
+ *
+ * `textWidthPt` is the width the tables are fitted to; see `tableColumnWidths`.
  */
 export function buildTableFillRequests(
   tabId: string,
   inserted: readonly InsertedTable[],
   tables: readonly RenderedTable[],
+  textWidthPt: number,
 ): docs_v1.Schema$Request[] {
   if (inserted.length !== tables.length) {
     throw new Error(`Expected ${tables.length} tables in the tab, found ${inserted.length}`);
@@ -99,6 +104,17 @@ export function buildTableFillRequests(
   for (let index = tables.length - 1; index >= 0; index -= 1) {
     const table = tables[index]!;
     const target = inserted[index]!;
+    const widths = tableColumnWidths(table, textWidthPt);
+    widths?.forEach((width, column) => {
+      requests.push({
+        updateTableColumnProperties: {
+          tableStartLocation: { tabId, index: target.startIndex },
+          columnIndices: [column],
+          tableColumnProperties: { widthType: "FIXED_WIDTH", width: { magnitude: width, unit: "PT" } },
+          fields: "widthType,width",
+        },
+      });
+    });
     if (table.callout !== undefined) {
       const color = { color: { rgbColor: CALLOUT_FILLS[table.callout] } };
       // A border in the fill's own colour: the box reads as one shaded block, not a grid.
@@ -244,7 +260,8 @@ function assertHasTabId(request: docs_v1.Schema$Request): void {
   const location = request.insertText?.location
     ?? request.insertDate?.location
     ?? request.insertTable?.location
-    ?? request.updateTableCellStyle?.tableStartLocation;
+    ?? request.updateTableCellStyle?.tableStartLocation
+    ?? request.updateTableColumnProperties?.tableStartLocation;
   const tabId = range?.tabId ?? location?.tabId;
   if (tabId === undefined || tabId === null || tabId.length === 0) {
     throw new Error(`Docs request built without a tabId: ${JSON.stringify(request)}`);

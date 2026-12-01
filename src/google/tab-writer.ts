@@ -1,6 +1,7 @@
 import type { DocsApiError, DocsTab, DocsTable, GoogleDocsApi } from "./docs-client.js";
 import type { RenderedSections } from "./renderer.js";
 import { buildTableFillRequests, buildWriteRequests } from "./requests.js";
+import { DEFAULT_TEXT_WIDTH_PT } from "./table-widths.js";
 import type { docs_v1 } from "@googleapis/docs";
 
 export type TabWriteOptions = Readonly<{
@@ -28,7 +29,9 @@ export type TabWriteResult =
  * two, because the Docs API does not allow writing a table's cells in the batch that inserts
  * it (developers.google.com/docs/api/how-tos/tables): the first inserts the text and empty
  * tables, a read finds where their cells landed, and the second fills them on the revision
- * the first returned, so an edit in between fails it rather than being written over.
+ * the first returned, so an edit in between fails it rather than being written over. The
+ * second batch also sizes each table's columns to its content, from the page width that
+ * same read reports; widths are not part of the notes, so read-back never sees them.
  *
  * The pair is not atomic. When the second batch fails, the tab is left with empty tables
  * and the caller reports the failure; the next pass reads those tables back empty, sees they
@@ -58,7 +61,7 @@ export async function writeTab(options: TabWriteOptions): Promise<TabWriteResult
       rejected: false,
     };
   }
-  const fill = buildTableFillRequests(tabId, inserted, rendered.tables);
+  const fill = buildTableFillRequests(tabId, inserted, rendered.tables, tab.textWidthPt ?? DEFAULT_TEXT_WIDTH_PT);
   // A 400 here is judged against the read just made, which is what the document is at now.
   return send(api, documentId, fill, written.revisionId, read.value.revisionId);
 }

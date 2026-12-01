@@ -1,9 +1,9 @@
 import type { Section } from "../note/markers.js";
 import { SIDECAR_SENTINEL } from "../note/sidecar.js";
 import { resolveCaptureTarget, writeCaptureState, type ResolveGoogleSinkOptions } from "./capture-sink.js";
-import type { DocsApiError, DocsTab, GoogleDocsApi } from "./docs-client.js";
+import type { DocsApiError, GoogleDocsApi } from "./docs-client.js";
 import { renderSections } from "./renderer.js";
-import { buildWriteRequests } from "./requests.js";
+import { findTab, writeTab } from "./tab-writer.js";
 
 /**
  * Mirrors a capture's transcript sidecar into its own Google Docs tab, for hosts that
@@ -128,14 +128,10 @@ export class GoogleTranscriptMirror {
       this.#options.onError?.(`The transcript tab is no longer in Google Doc ${documentId}.`);
       return;
     }
-    const { text, spans } = renderSections(transcriptSections(content));
-    const requests = buildWriteRequests({ tabId, bodyEndIndex: tab.bodyEndIndex, text, spans });
-    if (requests.length > 0) {
-      // No writeControl: this tab is Shorthand's alone and is rewritten whole, so a
-      // concurrent edit elsewhere in the doc (the notes tab, say) is no conflict.
-      const written = await api.batchUpdate(documentId, requests);
-      if (!written.ok) return this.#fail(written.error);
-    }
+    // No revision: this tab is Shorthand's alone and is rewritten whole, so a
+    // concurrent edit elsewhere in the doc (the notes tab, say) is no conflict.
+    const written = await writeTab({ api, documentId, tabId, bodyEndIndex: tab.bodyEndIndex, rendered: renderSections(transcriptSections(content)) });
+    if (!written.ok) return this.#fail(written.error);
     this.#pushed = content;
   }
 
@@ -183,13 +179,4 @@ function plainLine(line: string): string {
   if (callout !== null) return callout[1] === undefined || callout[1].length === 0 ? "" : `**${callout[1]}**`;
   if (line.startsWith(">")) return line.replace(/^>\s?/, "");
   return line;
-}
-
-function findTab(tabs: readonly DocsTab[], tabId: string): DocsTab | undefined {
-  for (const tab of tabs) {
-    if (tab.tabId === tabId) return tab;
-    const found = findTab(tab.childTabs, tabId);
-    if (found !== undefined) return found;
-  }
-  return undefined;
 }

@@ -166,14 +166,66 @@ describe("renderSections", () => {
     expect(levels).toEqual([2, 3]);
   });
 
-  test("Obsidian-only syntax degrades to clean text", () => {
-    const { text } = renderSections([
-      {
-        heading: "Notes",
-        markdown: "> [!warning] The **launch** may slip\n\nA ==key== date for [[Project Plan]].\n\n| Owner | Task |\n|---|---|\n| Mike | Deck |\n",
-      },
-    ]);
-    expect(text).toBe("Notes\nThe launch may slip\nA key date for Project Plan.\nOwner: Mike; Task: Deck\n");
+  test("a wikilink keeps only its text", () => {
+    const { text } = renderSections([{ heading: "Notes", markdown: "Notes for [[Project Plan]] and [[Q1|the quarter]]." }]);
+    expect(text).toBe("Notes\nNotes for Project Plan and the quarter.\n");
+  });
+
+  test("==highlight== becomes a highlight span, with other styling inside it", () => {
+    const { text, spans } = renderSections([{ heading: "Notes", markdown: "A ==**key** date== here." }]);
+    expect(text).toBe("Notes\nA key date here.\n");
+    const highlight = spans.find((span) => span.style.kind === "highlight")!;
+    expect(text.slice(highlight.start, highlight.end)).toBe("key date");
+    expect(spans.some((span) => span.style.kind === "bold" && text.slice(span.start, span.end) === "key")).toBe(true);
+  });
+
+  test("@date(YYYY-MM-DD) becomes a date mark that takes no text, inside a checklist item", () => {
+    const { text, dates, spans } = renderSections([{ heading: "Actions", markdown: "* [ ] Send the quote by @date(2026-12-04)\n* [ ] @date(2026-12-09) review" }]);
+    expect(text).toBe("Actions\nSend the quote by \n review\n");
+    expect(dates).toEqual([{ at: 26, date: "2026-12-04" }, { at: 27, date: "2026-12-09" }]);
+    expect(spans.find((span) => span.style.kind === "list")).toMatchObject({ start: 8, end: text.length, style: { preset: "checkbox" } });
+  });
+
+  test("an impossible date stays text instead of becoming a wrong chip", () => {
+    const { text, dates } = renderSections([{ heading: "Notes", markdown: "On @date(2026-02-30)." }]);
+    expect(text).toBe("Notes\nOn @date(2026-02-30).\n");
+    expect(dates).toEqual([]);
+  });
+
+  test("a table becomes an empty placeholder paragraph plus a table with its header in bold", () => {
+    const { text, tables } = renderSections([{ heading: "Owners", markdown: "Who does what:\n\n| Owner | Task |\n|---|---|\n| **Mike** | Deck by @date(2026-12-04) |\n| Priya |\n\nAfter." }]);
+    expect(text).toBe("Owners\nWho does what:\n\nAfter.\n");
+    expect(tables).toHaveLength(1);
+    const table = tables[0]!;
+    expect(table.at).toBe(22);
+    expect(table.callout).toBeUndefined();
+    expect(table.rows.map((row) => row.map((cell) => cell.text))).toEqual([["Owner", "Task"], ["Mike", "Deck by "], ["Priya", ""]]);
+    expect(table.rows[0]![0]!.spans).toEqual([{ start: 0, end: 5, style: { kind: "bold" } }]);
+    expect(table.rows[1]![1]!.dates).toEqual([{ at: 8, date: "2026-12-04" }]);
+  });
+
+  test("a callout becomes a shaded one-cell table holding its title in bold and its body", () => {
+    const { text, tables } = renderSections([{ heading: "Risks", markdown: "> [!danger] Vendor risk\n> The vendor may **slip**.\n> * Ask for dates" }]);
+    expect(text).toBe("Risks\n\n");
+    const callout = tables[0]!;
+    expect(callout.callout).toBe("warning");
+    expect(callout.rows).toHaveLength(1);
+    const cell = callout.rows[0]![0]!;
+    expect(cell.text).toBe("Vendor risk\nThe vendor may slip.\nAsk for dates\n");
+    expect(cell.spans).toContainEqual({ start: 0, end: 11, style: { kind: "bold" } });
+    expect(cell.spans).toContainEqual({ start: 33, end: 47, style: { kind: "list", preset: "bullet" } });
+  });
+
+  test("a table inside a callout falls back to a list of rows, since tables are kept one level deep", () => {
+    const { tables } = renderSections([{ heading: "Notes", markdown: "> [!info]\n> | Owner | Task |\n> |---|---|\n> | Mike | Deck |" }]);
+    expect(tables).toHaveLength(1);
+    expect(tables[0]!.rows[0]![0]!.text).toBe("Owner: Mike; Task: Deck\n");
+  });
+
+  test("a plain blockquote keeps its text as paragraphs", () => {
+    const { text, tables } = renderSections([{ heading: "Notes", markdown: "> Just a quote." }]);
+    expect(text).toBe("Notes\nJust a quote.\n");
+    expect(tables).toEqual([]);
   });
 
 });

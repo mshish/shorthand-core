@@ -16,6 +16,9 @@ export type {
   BatchUpdateValue,
   DocsTab,
   DocsParagraph,
+  DocsBlock,
+  DocsTable,
+  DocsTableCell,
 } from "./google/docs-client.js";
 
 export { FileTokenProvider, credentialsPath, readCredentials } from "./google/file-token-provider.js";

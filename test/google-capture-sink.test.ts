@@ -233,4 +233,75 @@ describe("resolveGoogleDocsSink", () => {
       expect(empty).toEqual({ ok: false, message: "Google Doc meeting-doc has no tab to write the notes into." });
     });
   });
+
+  describe("with a shared document the host chose (tabInDocumentId)", () => {
+    test("mints the note's tab there instead of in the credentials file's doc, and renames it", async () => {
+      const directory = await scratchDir();
+      const credentialsPath = await writeCredentials(directory, VALID);
+      const capturesDirectory = join(directory, "captures");
+      let mintedIn: string | undefined;
+      const api = fakeApi({
+        addDocumentTab: async (documentId) => { mintedIn = documentId; return { ok: true, value: { tabId: "daily-tab" } }; },
+      });
+      const result = await resolveGoogleDocsSink(
+        join(directory, "meeting.md"), {}, { credentialsPath, capturesDirectory, api, tabInDocumentId: " daily-doc " },
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(mintedIn).toBe("daily-doc");
+      expect(result.sink.describe).toBe("Google Doc daily-doc (tab daily-tab)");
+      const state = await onlyStateFile(capturesDirectory);
+      expect(state.contents.documentId).toBe("daily-doc");
+      expect(state.contents.tabId).toBe("daily-tab");
+    });
+
+    test("needs no document_id in the credentials file", async () => {
+      const directory = await scratchDir();
+      const { document_id: _shared, ...withoutDocument } = VALID;
+      const credentialsPath = await writeCredentials(directory, withoutDocument);
+      const result = await resolveGoogleDocsSink(
+        join(directory, "meeting.md"), {}, { credentialsPath, capturesDirectory: join(directory, "captures"), api: fakeApi(), tabInDocumentId: "weekly-doc" },
+      );
+      expect(result.ok).toBe(true);
+    });
+
+    test("nests the tab under its week's tab, making that tab only when it is missing", async () => {
+      const directory = await scratchDir();
+      const credentialsPath = await writeCredentials(directory, VALID);
+      const week = "Nov 30 – Dec 6";
+      const minted: Array<{ title: string; parentTabId?: string }> = [];
+      let tabs = [{ tabId: "t.0", title: "Tab 1", bodyEndIndex: 1, paragraphs: [], childTabs: [] }];
+      const api = fakeApi({
+        getDocument: async () => ({ ok: true, value: { revisionId: "r1", tabs } }),
+        addDocumentTab: async (_documentId, title, options = {}) => {
+          minted.push({ title, ...options });
+          const tabId = `t.${minted.length}`;
+          if (options.parentTabId === undefined) tabs = [...tabs, { tabId, title, bodyEndIndex: 1, paragraphs: [], childTabs: [] }];
+          return { ok: true, value: { tabId } };
+        },
+      });
+      const options = { credentialsPath, api, tabInDocumentId: "weekly-doc", parentTabTitle: week };
+      const first = await resolveGoogleDocsSink(join(directory, "monday.md"), {}, { ...options, capturesDirectory: join(directory, "a") });
+      const second = await resolveGoogleDocsSink(join(directory, "tuesday.md"), {}, { ...options, capturesDirectory: join(directory, "b") });
+      expect(first.ok && second.ok).toBe(true);
+      expect(minted).toEqual([
+        { title: week },
+        { title: "monday", parentTabId: "t.1" },
+        { title: "tuesday", parentTabId: "t.1" },
+      ]);
+    });
+
+    test("refuses to be given together with the note's own document", async () => {
+      const directory = await scratchDir();
+      const credentialsPath = await writeCredentials(directory, VALID);
+      const result = await resolveGoogleDocsSink(join(directory, "meeting.md"), {}, {
+        credentialsPath,
+        capturesDirectory: join(directory, "captures"),
+        api: fakeApi(),
+        documentId: "meeting-doc",
+        tabInDocumentId: "daily-doc",
+      });
+      expect(result).toEqual({ ok: false, message: "Give a meeting's own Google Doc or a doc to add its tab to, not both." });
+    });
+  });
 });

@@ -33,6 +33,8 @@ export type DocsParagraph = Readonly<{
 }>;
 export type DocsTab = Readonly<{
   tabId: string;
+  /** The tab's name as shown in the doc. Optional so test fakes need not set it. */
+  title?: string;
   bodyEndIndex: number;
   paragraphs: readonly DocsParagraph[];
   childTabs: readonly DocsTab[];
@@ -198,8 +200,10 @@ function toDocsTab(tab: docs_v1.Schema$Tab): DocsTab {
     .filter((paragraph): paragraph is docs_v1.Schema$Paragraph => paragraph !== undefined && paragraph !== null)
     .map((paragraph) => toDocsParagraph(paragraph, lists))
     .filter((paragraph) => paragraph.text.length > 0);
+  const title = tab.tabProperties?.title;
   return {
     tabId: tab.tabProperties?.tabId ?? "",
+    ...(typeof title === "string" ? { title } : {}),
     bodyEndIndex,
     paragraphs,
     childTabs: (tab.childTabs ?? []).map(toDocsTab),

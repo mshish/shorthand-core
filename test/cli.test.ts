@@ -42,7 +42,7 @@ mock.module("ai-sdk-ollama", () => ({ createOllama: fakeProviderFactory() }));
 // Imported after the mocks are registered, for the reason test/llm-client.test.ts documents:
 // these modules read the provider factories at call time through live bindings, so the
 // registration has to happen before the module graph that reaches them is evaluated.
-const { acpLaunchFromArgs, createEnhanceRunner, runCli, runFinalEnhancementWithRetries, selectAgent } = await import("../bin/shorthand-notes.js");
+const { acpLaunchFromArgs, claudeClientOptions, createEnhanceRunner, runCli, runFinalEnhancementWithRetries, selectAgent } = await import("../bin/shorthand-notes.js");
 const { AcpAgentClient } = await import("../src/agent/acp-client.js");
 const { LlmAgentClient } = await import("../src/agent/llm-client.js");
 
@@ -297,7 +297,7 @@ describe("shorthand-notes CLI", () => {
     const entry = join(process.cwd(), "bin", "shorthand-notes.ts");
     const result = await run(entry, ["google-login"], withoutGoogleOAuthEnv());
     expect(result.code).toBe(2);
-    expect(result.stderr).toContain("Expected capture, enhance, init-note, read-block, set-sections, or default-guidance.");
+    expect(result.stderr).toContain("Expected capture, enhance, init-note, read-block, set-sections, default-guidance, or models.");
     expect(result.stderr).not.toContain("google-login");
     expect(result.stderr).not.toContain("--client-id");
   });
@@ -690,6 +690,12 @@ describe("shorthand-notes CLI", () => {
       });
     });
 
+    test("--claude-model reaches the Claude client, and a blank one leaves the CLI default", () => {
+      expect(claudeClientOptions(["--claude-model", "opus[1m]"])).toEqual({ model: "opus[1m]" });
+      expect(claudeClientOptions(["--claude-model=  "])).toEqual({});
+      expect(claudeClientOptions([])).toEqual({});
+    });
+
     test("parses --backend codex and selects the Codex backend", async () => {
       const result = await selectAgent(["--backend", "codex"], {});
       if (!result.ok) throw new Error(`expected ok, got: ${result.message}`);
@@ -1020,6 +1026,34 @@ process.stdout.write('{"t":"final","session":1,"speaker":"me","text":"done","emi
       expect(meeting.out.trim()).toBe(defaultEditorialGuidance("meeting", "google-docs"));
       const assisted = await printed(["--assisted-notes", "--sink", "google"]);
       expect(assisted.out.trim()).toBe(defaultEditorialGuidance("assisted-notes", "google-docs"));
+    });
+  });
+
+  describe("models", () => {
+    async function printed(args: readonly string[]): Promise<{ code: number; out: string }> {
+      const chunks: string[] = [];
+      const write = process.stdout.write;
+      process.stdout.write = ((chunk: string | Uint8Array) => { chunks.push(String(chunk)); return true; }) as typeof process.stdout.write;
+      try {
+        const code = await runCli(["models", ...args], {});
+        return { code, out: chunks.join("") };
+      } finally {
+        process.stdout.write = write;
+      }
+    }
+
+    test("a backend whose CLI is missing prints its failure reason as JSON and exits 1", async () => {
+      const missing = join(tmpdir(), "shorthand-no-such-cursor-agent.exe");
+      const result = await printed(["--backend", "cursor", "--cursor-exe", missing]);
+      expect(result.code).toBe(1);
+      const parsed = JSON.parse(result.out) as { error: { reason: string; message: string } };
+      expect(parsed.error.reason).toBe("executable-not-found");
+    });
+
+    test("an unsupported backend is a usage error", async () => {
+      const result = await printed(["--backend", "llm"]);
+      expect(result.code).toBe(2);
+      expect(result.out).toBe("");
     });
   });
 

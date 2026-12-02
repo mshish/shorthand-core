@@ -139,6 +139,34 @@ DO NOT include any introductory or concluding conversational prose.
 DO NOT wrap the output in explanations.
 Output ONLY the valid JSON object starting with "{" and ending with "}".`;
 
+export type AcpSpawn = Readonly<{ command: string; args: string[]; windowsVerbatimArguments?: boolean }>;
+
+/**
+ * How to start an ACP agent program, which on Windows is often a script rather than an
+ * executable: Cursor's installer puts `agent.cmd` and `agent.ps1` on PATH. Node refuses to
+ * spawn a `.cmd` or `.bat` directly (EINVAL since the CVE-2024-27980 fix), and its documented
+ * route is to run it through `cmd.exe /d /s /c`
+ * (https://nodejs.org/api/child_process.html#spawning-bat-and-cmd-files-on-windows). The
+ * command line is passed verbatim, so the program path is quoted and each argument too.
+ */
+export function acpSpawnCommand(
+  executable: string,
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  comspec: string = process.env.ComSpec ?? "cmd.exe",
+): AcpSpawn {
+  if (platform !== "win32") return { command: executable, args: [...args] };
+  const lower = executable.toLowerCase();
+  if (lower.endsWith(".ps1")) {
+    return { command: "powershell.exe", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", executable, ...args] };
+  }
+  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
+    const line = [executable, ...args].map((part) => `"${part}"`).join(" ");
+    return { command: comspec, args: ["/d", "/s", "/c", `"${line}"`], windowsVerbatimArguments: true };
+  }
+  return { command: executable, args: [...args] };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -498,23 +526,15 @@ export class AcpAgentClient implements AgentClient {
         throw new AgentQueryError("Could not locate an ACP or Cursor executable.");
       }
 
-      const isWindows = process.platform === "win32";
-      let spawnCommand = executable;
-      const baseArgs = transport.args ?? ["acp"];
-      let spawnArgs = [...baseArgs];
-
-      if (isWindows && executable.toLowerCase().endsWith(".ps1")) {
-        spawnCommand = "powershell.exe";
-        spawnArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", executable, ...baseArgs];
-      }
-
+      const launch = acpSpawnCommand(executable, transport.args ?? ["acp"]);
       const spawnFn = this.#options.spawnFn ?? spawn;
       let child: ChildProcess;
       try {
-        child = spawnFn(spawnCommand, spawnArgs, {
+        child = spawnFn(launch.command, launch.args, {
           stdio: ["pipe", "pipe", "pipe"],
           env: environment,
           windowsHide: true,
+          ...(launch.windowsVerbatimArguments === true ? { windowsVerbatimArguments: true } : {}),
         });
       } catch (error) {
         throw new AgentQueryError(

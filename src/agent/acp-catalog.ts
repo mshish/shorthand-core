@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,7 @@ import {
   type AgentModel,
   type CatalogFailureReason,
 } from "./catalog.js";
-import { detectCursorExecutable } from "./acp-client.js";
+import { acpSpawnCommand, detectCursorExecutable } from "./acp-client.js";
 import { CORE_VERSION } from "../config.js";
 import { Utf8LineReader } from "../ndjson.js";
 
@@ -32,6 +32,18 @@ function withStderr(message: string, stderr: string): string {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+/**
+ * ACP's `auth_required` error code. The spec says `session/new` "May return an `auth_required`
+ * (`-32000`) error if the agent requires authentication"
+ * (https://agentclientprotocol.com/protocol/schema), and the SDK's `RequestError.authRequired`
+ * uses the same number. Cursor CLI's `agent acp` answers exactly this when nobody has run
+ * `agent login`.
+ */
+const ACP_AUTH_REQUIRED = -32000;
+
+/** A `session/new` refused for want of a login — a signed-out catalog, not a failed fetch. */
+class AcpAuthRequired extends Error {}
 
 function jsonRpcErrorMessage(error: unknown): string {
   if (isRecord(error) && typeof error.message === "string") return error.message;
@@ -172,6 +184,12 @@ export function toAcpCatalog(initResult: unknown, sessionResult: unknown): Agent
   };
 }
 
+/**
+ * No models, because an agent that refused `session/new` has not said which ones it offers, and
+ * no `account`, because nobody is signed in.
+ */
+const SIGNED_OUT_ACP_CATALOG: AgentCatalog = { models: [], signedIn: false };
+
 function classifyAcpCatalogFailure(error: unknown, stderr = ""): AgentCatalogError {
   if (error instanceof AgentCatalogError) return error;
   const code =
@@ -272,6 +290,10 @@ function runAcpHandshake(
       pending.delete(parsed.id);
 
       if ("error" in parsed && parsed.error !== undefined && parsed.error !== null) {
+        if (isRecord(parsed.error) && parsed.error.code === ACP_AUTH_REQUIRED) {
+          waiter.reject(new AcpAuthRequired(jsonRpcErrorMessage(parsed.error)));
+          return;
+        }
         waiter.reject(
           new AgentCatalogError(
             "protocol",
@@ -308,10 +330,22 @@ function runAcpHandshake(
         protocolVersion: 1,
         clientInfo: { name: "shorthand-core", version: CORE_VERSION },
       });
-      const sessionResult = await request("session/new", {
-        cwd: scratchDir,
-        mcpServers: [],
-      });
+      let sessionResult: unknown;
+      try {
+        sessionResult = await request("session/new", {
+          cwd: scratchDir,
+          mcpServers: [],
+        });
+      } catch (error) {
+        // Signed out is a state, not a failure — the same split catalog.ts draws for Claude and
+        // Codex. Without this a signed-out Cursor reached the user as "could not understand the
+        // response", which names the wrong fix.
+        if (error instanceof AcpAuthRequired) {
+          succeed(SIGNED_OUT_ACP_CATALOG);
+          return;
+        }
+        throw error;
+      }
       succeed(toAcpCatalog(initResult, sessionResult));
     })().catch(fail);
   });
@@ -334,23 +368,15 @@ export async function listAcpModels(options: ListAcpModelsOptions = {}): Promise
     );
   }
 
-  const isWindows = process.platform === "win32";
-  let spawnCommand = executable;
-  const baseArgs = options.args ?? ["acp"];
-  let spawnArgs = [...baseArgs];
-
-  if (isWindows && executable.toLowerCase().endsWith(".ps1")) {
-    spawnCommand = "powershell.exe";
-    spawnArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", executable, ...baseArgs];
-  }
-
+  const launch = acpSpawnCommand(executable, options.args ?? ["acp"]);
   const spawnFn = options.spawnFn ?? spawn;
   let child: ChildProcess;
   try {
-    child = spawnFn(spawnCommand, spawnArgs, {
+    child = spawnFn(launch.command, launch.args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: environment,
       windowsHide: true,
+      ...(launch.windowsVerbatimArguments === true ? { windowsVerbatimArguments: true } : {}),
     });
   } catch (error) {
     throw classifyAcpCatalogFailure(error);
@@ -392,7 +418,14 @@ export async function listAcpModels(options: ListAcpModelsOptions = {}): Promise
     clearTimeout(timer);
     if (child.exitCode === null && child.signalCode === null) {
       try {
-        child.kill();
+        // The tree, as AcpAgentClient's close() does: a `.cmd` or `.ps1` launch puts a shell
+        // between us and the agent, and killing only the shell leaves the agent holding our
+        // pipes, so the probe — and a `shorthand-notes models` run — never exits.
+        if (process.platform === "win32" && child.pid !== undefined) {
+          spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
+        } else {
+          child.kill();
+        }
       } catch {
         // Deliberately swallowed
       }

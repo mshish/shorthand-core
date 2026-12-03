@@ -9,6 +9,7 @@ import {
   toAcpCatalog,
   type ListAcpModelsOptions,
 } from "../src/agent/acp-catalog.js";
+import { acpSpawnCommand } from "../src/agent/acp-client.js";
 import { CORE_VERSION } from "../src/config.js";
 import { Utf8LineReader } from "../src/ndjson.js";
 
@@ -403,6 +404,18 @@ describe("listAcpModels", () => {
     expect(child.killed).toBe(true);
   });
 
+  it("runs a Windows .cmd through cmd.exe, which Node will not spawn directly", () => {
+    expect(acpSpawnCommand("C:\\Program Files\\cursor\\agent.cmd", ["acp"], "win32", "C:\\Windows\\cmd.exe")).toEqual({
+      command: "C:\\Windows\\cmd.exe",
+      args: ["/d", "/s", "/c", '""C:\\Program Files\\cursor\\agent.cmd" "acp""'],
+      windowsVerbatimArguments: true,
+    });
+    expect(acpSpawnCommand("/usr/local/bin/agent.cmd", ["acp"], "linux")).toEqual({
+      command: "/usr/local/bin/agent.cmd",
+      args: ["acp"],
+    });
+  });
+
   it("rejects with timeout and terminates child process when probe exceeds timeoutMs", async () => {
     const child = createMockProcess();
     wireMockAcpServer(child, { ignoreSessionNew: true });
@@ -475,6 +488,23 @@ describe("listAcpModels", () => {
       expect((error as AgentCatalogError).reason).toBe("protocol");
       expect((error as AgentCatalogError).message).toContain("Internal error");
     }
+    expect(child.killed).toBe(true);
+  });
+
+  it("resolves a signed-out catalog when session/new answers auth_required (-32000)", async () => {
+    const child = createMockProcess();
+    // The exact error Cursor CLI's `agent acp` sends with no `agent login`, captured live.
+    wireMockAcpServer(child, {
+      authMethods: [{ id: "cursor_login", name: "Cursor Login" }],
+      rpcError: { code: -32000, message: "Authentication required" },
+    });
+
+    const catalog = await listAcpModels({
+      executableOverride: "mock-agent",
+      spawnFn: (() => child) as unknown as typeof spawn,
+    });
+
+    expect(catalog).toEqual({ models: [], signedIn: false });
     expect(child.killed).toBe(true);
   });
 

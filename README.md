@@ -71,7 +71,7 @@ During capture with `--sink google`, two small grey lines at the top of the note
 
 Pass `--guidance-file <path>` to capture or enhance to use your own note-taking prompt in place of the built-in one; an empty file means the built-in prompt. The safety rules around it are never replaceable. `shorthand-notes default-guidance [--assisted-notes] [--sink google]` prints the built-in prompt, to start your own from.
 
-`shorthand-notes models --backend claude|codex|cursor` prints that tool's models as one JSON line, `{"catalog": {...}}`, with `signedIn: false` when nobody is logged in to it. If the list can't be fetched at all, it prints `{"error": {"reason": ...}}` instead and exits 1; `reason` is `executable-not-found`, `spawn-failed`, `timeout`, or `protocol`. Pass the chosen model back to `capture` or `enhance` as `--claude-model`, `--codex-model`, or `--cursor-model`.
+`shorthand-notes models --backend claude|codex|cursor` prints that tool's models as one JSON line, `{"catalog": {...}}`, with `signedIn: false` when nobody is logged in to it. If the list can't be fetched at all, it prints `{"error": {"reason": ...}}` instead and exits 1; `reason` is `executable-not-found`, `spawn-failed`, `timeout`, or `protocol`. Pass the chosen model back to `capture` or `enhance` as `--claude-model`, `--codex-model`, or `--cursor-model`. For Claude Code and Codex, pass an effort from that model's catalog entry as `--claude-effort` or `--codex-effort`. Omit the effort flag for the provider's default.
 
 Run `node dist/shorthand-notes.mjs` to see every command and option.
 

@@ -60,7 +60,7 @@ import type { GoogleTranscriptMirror, TabTitleStyle } from "shorthand-core/googl
 function usage(message?: string): number {
   if (message !== undefined) console.error(message);
   console.error(
-    "Usage:\n  shorthand-notes capture --note <meeting-note.md> [--vault <path>] [--sidecar <transcript.md>] [--shorthand <path>] [--fake-stream [script-path]] [--no-reconnect] [--exit-after-session] [--enhance] [--assisted-notes] [--guidance-file <path>] [--sink markdown|google] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--google-transcript] [--backend claude|llm|codex|cursor|acp] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--codex-exe <path>] [--codex-model <model>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes enhance --note <path> --transcript <path> [--vault <path>] [--tier tick|link] [--sink markdown|google] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--backend claude|llm|codex|cursor|acp] [--dry-run] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--codex-exe <path>] [--codex-model <model>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes init-note --vault <path> --note <path> [--title <text>] [--sidecar <path>]\n  shorthand-notes read-block --note <path> [--vault <path>]\n  shorthand-notes set-sections --note <path> [--vault <path>] --json <file> (--expect-hash <sha256> | --force)\n  shorthand-notes default-guidance [--assisted-notes] [--sink markdown|google]\n\n--backend llm makes its requests through the running Shorthand app, which holds the provider key; open Shorthand before capture.",
+    "Usage:\n  shorthand-notes capture --note <meeting-note.md> [--vault <path>] [--sidecar <transcript.md>] [--shorthand <path>] [--fake-stream [script-path]] [--no-reconnect] [--exit-after-session] [--enhance] [--assisted-notes] [--guidance-file <path>] [--sink markdown|google] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--google-transcript] [--backend claude|llm|codex|cursor|acp] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--claude-effort <effort>] [--codex-exe <path>] [--codex-model <model>] [--codex-effort <effort>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes enhance --note <path> --transcript <path> [--vault <path>] [--tier tick|link] [--sink markdown|google] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--backend claude|llm|codex|cursor|acp] [--dry-run] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--claude-effort <effort>] [--codex-exe <path>] [--codex-model <model>] [--codex-effort <effort>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes init-note --vault <path> --note <path> [--title <text>] [--sidecar <path>]\n  shorthand-notes read-block --note <path> [--vault <path>]\n  shorthand-notes set-sections --note <path> [--vault <path>] --json <file> (--expect-hash <sha256> | --force)\n  shorthand-notes default-guidance [--assisted-notes] [--sink markdown|google]\n\n--backend llm makes its requests through the running Shorthand app, which holds the provider key; open Shorthand before capture.",
   );
   return 2;
 }
@@ -73,8 +73,8 @@ function timestampName(date: Date): string {
 const KNOWN_FLAGS = new Set([
   "--note", "--vault", "--sidecar", "--shorthand", "--fake-stream", "--no-reconnect",
   "--title", "--json", "--expect-hash", "--force", "--enhance", "--transcript",
-  "--tier", "--dry-run", "--agent-stub", "--claude", "--claude-model", "--sink", "--backend", "--codex-exe",
-  "--codex-model", "--codex-base-url", "--llm-provider", "--llm-model", "--llm-base-url",
+  "--tier", "--dry-run", "--agent-stub", "--claude", "--claude-model", "--claude-effort", "--sink", "--backend", "--codex-exe",
+  "--codex-model", "--codex-effort", "--codex-base-url", "--llm-provider", "--llm-model", "--llm-base-url",
   "--exit-after-session", "--cursor-exe", "--cursor-model", "--acp-exe", "--acp-args", "--acp-model",
   "--google-document", "--google-tab-in", "--google-tab-under", "--google-tab-title-style", "--google-transcript", "--assisted-notes", "--guidance-file",
 ]);
@@ -692,9 +692,23 @@ function isLlmProviderId(value: string): value is LlmProviderId {
  * `opus[1m]`). Blank or absent leaves the Claude CLI on its own default, the way a blank
  * `--codex-model` and `--cursor-model` do.
  */
-export function claudeClientOptions(args: readonly string[]): { model?: string } {
+export function claudeClientOptions(args: readonly string[]): { model?: string; effort?: string } {
   const model = argumentValue(args, "--claude-model")?.trim();
-  return model === undefined || model.length === 0 ? {} : { model };
+  const effort = argumentValue(args, "--claude-effort")?.trim();
+  return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+}
+
+export function codexClientOptions(args: readonly string[], environment: NodeJS.ProcessEnv) {
+  const codexPathOverride = detectCodexExecutable(argumentValue(args, "--codex-exe"), environment);
+  const model = resolveCodexModel(argumentValue(args, "--codex-model"), environment);
+  const baseUrl = resolveCodexBaseUrl(argumentValue(args, "--codex-base-url"), environment);
+  const modelReasoningEffort = argumentValue(args, "--codex-effort")?.trim();
+  return {
+    ...(codexPathOverride === undefined ? {} : { codexPathOverride }),
+    ...(model === undefined ? {} : { model }),
+    ...(baseUrl === undefined ? {} : { baseUrl }),
+    ...(modelReasoningEffort ? { modelReasoningEffort } : {}),
+  };
 }
 
 export async function selectAgent(
@@ -731,17 +745,7 @@ export async function selectAgent(
     if (argumentValue(args, "--claude") !== undefined) {
       throw new ArgumentError("--claude cannot be combined with --backend codex; the Codex backend never launches a Claude Code executable.");
     }
-    const codexOverride = detectCodexExecutable(argumentValue(args, "--codex-exe"), environment);
-    const codexModel = resolveCodexModel(argumentValue(args, "--codex-model"), environment);
-    const codexBaseUrl = resolveCodexBaseUrl(argumentValue(args, "--codex-base-url"), environment);
-    return {
-      ok: true,
-      agent: new CodexAgentClient({
-        ...(codexOverride === undefined ? {} : { codexPathOverride: codexOverride }),
-        ...(codexModel === undefined ? {} : { model: codexModel }),
-        ...(codexBaseUrl === undefined ? {} : { baseUrl: codexBaseUrl }),
-      }),
-    };
+    return { ok: true, agent: new CodexAgentClient(codexClientOptions(args, environment)) };
   }
   if (argumentValue(args, "--claude") !== undefined) {
     throw new ArgumentError("--claude cannot be combined with --backend llm; the LLM backend never launches a Claude Code executable.");

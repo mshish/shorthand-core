@@ -42,7 +42,7 @@ mock.module("ai-sdk-ollama", () => ({ createOllama: fakeProviderFactory() }));
 // Imported after the mocks are registered, for the reason test/llm-client.test.ts documents:
 // these modules read the provider factories at call time through live bindings, so the
 // registration has to happen before the module graph that reaches them is evaluated.
-const { acpLaunchFromArgs, claudeClientOptions, createEnhanceRunner, runCli, runFinalEnhancementWithRetries, selectAgent } = await import("../bin/shorthand-notes.js");
+const { acpLaunchFromArgs, claudeClientOptions, codexClientOptions, createEnhanceRunner, runCli, runFinalEnhancementWithRetries, selectAgent } = await import("../bin/shorthand-notes.js");
 const { AcpAgentClient } = await import("../src/agent/acp-client.js");
 const { LlmAgentClient } = await import("../src/agent/llm-client.js");
 
@@ -634,13 +634,15 @@ describe("shorthand-notes CLI", () => {
       });
 
       test("--backend cursor finds Cursor on PATH when --cursor-exe is absent", async () => {
-        const cursor = await fakeProgram("agent");
-        const result = acpLaunchFromArgs("cursor", [], { PATH: dirname(cursor), HOME: dirname(cursor) });
+        const cursor = await fakeProgram(process.platform === "win32" ? "agent.cmd" : "agent");
+        const directory = dirname(cursor);
+        const result = acpLaunchFromArgs("cursor", [], { PATH: directory, HOME: directory, LOCALAPPDATA: directory });
         expect(result.ok && result.command).toBe(cursor);
       });
 
       test("--backend cursor says what to do when Cursor is not installed", () => {
-        expect(acpLaunchFromArgs("cursor", [], { PATH: "", HOME: join(tmpdir(), "no-such-home") })).toEqual({
+        const absent = join(tmpdir(), "no-such-home");
+        expect(acpLaunchFromArgs("cursor", [], { PATH: "", HOME: absent, LOCALAPPDATA: absent })).toEqual({
           ok: false, message: "Could not find the Cursor command line tool. Install it, or pass --cursor-exe.",
         });
       });
@@ -694,6 +696,17 @@ describe("shorthand-notes CLI", () => {
       expect(claudeClientOptions(["--claude-model", "opus[1m]"])).toEqual({ model: "opus[1m]" });
       expect(claudeClientOptions(["--claude-model=  "])).toEqual({});
       expect(claudeClientOptions([])).toEqual({});
+    });
+
+    test("passes catalog effort to the SDK options and leaves blank or absent effort unset", () => {
+      expect(claudeClientOptions(["--claude-model=opus", "--claude-effort", "xhigh"])).toEqual({
+        model: "opus", effort: "xhigh",
+      });
+      expect(claudeClientOptions(["--claude-effort=  "])).not.toHaveProperty("effort");
+      expect(codexClientOptions(["--codex-model=gpt-5.6-sol", "--codex-effort=ultra"], {}))
+        .toMatchObject({ model: "gpt-5.6-sol", modelReasoningEffort: "ultra" });
+      expect(codexClientOptions(["--codex-effort=  "], {})).not.toHaveProperty("modelReasoningEffort");
+      expect(codexClientOptions([], {})).not.toHaveProperty("modelReasoningEffort");
     });
 
     test("parses --backend codex and selects the Codex backend", async () => {

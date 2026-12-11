@@ -56,11 +56,12 @@ import {
   transcriptWikilink,
 } from "shorthand-core/markdown";
 import type { GoogleTranscriptMirror, TabTitleStyle } from "shorthand-core/google";
+import type { NoteCraftApi, NoteCraftTranscriptMirror } from "shorthand-core/notecraft";
 
 function usage(message?: string): number {
   if (message !== undefined) console.error(message);
   console.error(
-    "Usage:\n  shorthand-notes capture --note <meeting-note.md> [--vault <path>] [--sidecar <transcript.md>] [--shorthand <path>] [--fake-stream [script-path]] [--no-reconnect] [--exit-after-session] [--enhance] [--assisted-notes] [--guidance-file <path>] [--sink markdown|google] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--google-transcript] [--backend claude|llm|codex|cursor|acp] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--claude-effort <effort>] [--codex-exe <path>] [--codex-model <model>] [--codex-effort <effort>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes enhance --note <path> --transcript <path> [--vault <path>] [--tier tick|link] [--sink markdown|google] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--backend claude|llm|codex|cursor|acp] [--dry-run] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--claude-effort <effort>] [--codex-exe <path>] [--codex-model <model>] [--codex-effort <effort>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes init-note --vault <path> --note <path> [--title <text>] [--sidecar <path>]\n  shorthand-notes read-block --note <path> [--vault <path>]\n  shorthand-notes set-sections --note <path> [--vault <path>] --json <file> (--expect-hash <sha256> | --force)\n  shorthand-notes default-guidance [--assisted-notes] [--sink markdown|google]\n\n--backend llm makes its requests through the running Shorthand app, which holds the provider key; open Shorthand before capture.",
+    "Usage:\n  shorthand-notes capture --note <meeting-note.md> [--vault <path>] [--sidecar <transcript.md>] [--shorthand <path>] [--fake-stream [script-path]] [--no-reconnect] [--exit-after-session] [--enhance] [--assisted-notes] [--guidance-file <path>] [--sink markdown|google|notecraft] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--google-transcript] [--notecraft-notebooks <folder>] [--notecraft-section <path>] [--notecraft-cli <path>] [--notecraft-transcript] [--backend claude|llm|codex|cursor|acp] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--claude-effort <effort>] [--codex-exe <path>] [--codex-model <model>] [--codex-effort <effort>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes enhance --note <path> --transcript <path> [--vault <path>] [--tier tick|link] [--sink markdown|google|notecraft] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--notecraft-notebooks <folder>] [--notecraft-section <path>] [--notecraft-cli <path>] [--backend claude|llm|codex|cursor|acp] [--dry-run] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--claude-effort <effort>] [--codex-exe <path>] [--codex-model <model>] [--codex-effort <effort>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes init-note --vault <path> --note <path> [--title <text>] [--sidecar <path>]\n  shorthand-notes read-block --note <path> [--vault <path>]\n  shorthand-notes set-sections --note <path> [--vault <path>] --json <file> (--expect-hash <sha256> | --force)\n  shorthand-notes default-guidance [--assisted-notes] [--sink markdown|google|notecraft]\n\n--backend llm makes its requests through the running Shorthand app, which holds the provider key; open Shorthand before capture.",
   );
   return 2;
 }
@@ -77,7 +78,18 @@ const KNOWN_FLAGS = new Set([
   "--codex-model", "--codex-effort", "--codex-base-url", "--llm-provider", "--llm-model", "--llm-base-url",
   "--exit-after-session", "--cursor-exe", "--cursor-model", "--acp-exe", "--acp-args", "--acp-model",
   "--google-document", "--google-tab-in", "--google-tab-under", "--google-tab-title-style", "--google-transcript", "--assisted-notes", "--guidance-file",
+  "--notecraft-notebooks", "--notecraft-section", "--notecraft-cli", "--notecraft-transcript",
 ]);
+
+type SinkKind = "markdown" | "google" | "notecraft";
+
+/** `--sink`, defaulting to markdown; undefined when the value names no sink. */
+function sinkKind(args: readonly string[]): SinkKind | undefined {
+  const value = argumentValue(args, "--sink") ?? "markdown";
+  return value === "markdown" || value === "google" || value === "notecraft" ? value : undefined;
+}
+
+const SINK_USAGE = "--sink must be markdown, google or notecraft.";
 
 class ArgumentError extends Error {}
 
@@ -108,6 +120,40 @@ function googleDocumentOptions(
   };
 }
 
+/**
+ * The one headless NoteCraft MCP server this process runs, started the first time the sink
+ * or the transcript mirror needs it and shared by both. `--notecraft-cli` says where
+ * notecraft-cli is (else NOTECRAFT_CLI, else the PATH) and `--notecraft-notebooks` which
+ * notebooks folder it opens (else NoteCraft's own setting).
+ */
+let noteCraftConnection: Promise<NoteCraftApi> | undefined;
+
+function noteCraft(args: readonly string[], environment: NodeJS.ProcessEnv): Promise<NoteCraftApi> {
+  noteCraftConnection ??= (async () => {
+    // Loaded dynamically, like the Google sink, so the default Markdown path never loads it.
+    const { openNoteCraft } = await import("shorthand-core/notecraft");
+    const executable = argumentValue(args, "--notecraft-cli");
+    const notebooksFolder = argumentValue(args, "--notecraft-notebooks");
+    return openNoteCraft(environment, {
+      ...(executable === undefined ? {} : { executable }),
+      ...(notebooksFolder === undefined ? {} : { notebooksFolder: resolveFrom(process.cwd(), notebooksFolder) }),
+    });
+  })();
+  return noteCraftConnection;
+}
+
+/** Stops the NoteCraft server, if this process started one; it holds the event loop open. */
+async function closeNoteCraft(): Promise<void> {
+  const connection = noteCraftConnection;
+  noteCraftConnection = undefined;
+  if (connection !== undefined) await (await connection).close();
+}
+
+function noteCraftSection(args: readonly string[]): { section?: string } {
+  const section = argumentValue(args, "--notecraft-section");
+  return section === undefined ? {} : { section };
+}
+
 function argumentValue(args: readonly string[], flag: string, optionalValue = false): string | undefined {
   const assigned = args.find((argument) => argument.startsWith(`${flag}=`));
   if (assigned !== undefined) {
@@ -135,10 +181,10 @@ function resolveFrom(base: string, value: string): string {
  * own from it. The safety rules are not part of it: no `--guidance-file` can replace them.
  */
 function printDefaultGuidance(args: readonly string[]): number {
-  const sink = argumentValue(args, "--sink") ?? "markdown";
-  if (sink !== "markdown" && sink !== "google") return usage("--sink must be markdown or google.");
+  const sink = sinkKind(args);
+  if (sink === undefined) return usage(SINK_USAGE);
   const mode = args.includes("--assisted-notes") ? "assisted-notes" : "meeting";
-  process.stdout.write(`${defaultEditorialGuidance(mode, sink === "google" ? "google-docs" : "obsidian")}\n`);
+  process.stdout.write(`${defaultEditorialGuidance(mode, sink === "google" ? "google-docs" : sink === "notecraft" ? "notecraft" : "obsidian")}\n`);
   return 0;
 }
 
@@ -255,12 +301,13 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
   let notesSink: NoteSink | undefined;
   let closeApp: (() => void) | undefined;
   if (args.includes("--enhance")) {
-    const sinkArg = argumentValue(args, "--sink") ?? "markdown";
-    if (sinkArg !== "markdown" && sinkArg !== "google") return usage("--sink must be markdown or google.");
+    const sinkArg = sinkKind(args);
+    if (sinkArg === undefined) return usage(SINK_USAGE);
     const resolved = await createEnhanceRunner(
       note, vault, sinkArg, args, environment, false, DEFAULT_CONFIG.enhancement.timeoutMs, new Date(),
     );
     if (!resolved.ok) {
+      await closeNoteCraft();
       console.error(resolved.message);
       return 1;
     }
@@ -297,14 +344,36 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
     if (!resolvedMirror.ok) {
       enhancer?.stop();
       closeApp?.();
+      await closeNoteCraft();
       console.error(resolvedMirror.message);
       return 1;
     }
     transcriptMirror = resolvedMirror.mirror;
   }
+  // `--notecraft-transcript`: the same, as a "Transcript" subpage of the meeting's NoteCraft page.
+  let noteCraftTranscript: NoteCraftTranscriptMirror | undefined;
+  if (args.includes("--notecraft-transcript")) {
+    const { resolveNoteCraftTranscriptMirror } = await import("shorthand-core/notecraft");
+    const resolvedMirror = await resolveNoteCraftTranscriptMirror(note, environment, {
+      api: await noteCraft(args, environment),
+      ...noteCraftSection(args),
+      intervalMs: DEFAULT_CONFIG.googleTranscriptIntervalMs,
+      onError: (message) => console.error(message),
+    });
+    if (!resolvedMirror.ok) {
+      enhancer?.stop();
+      closeApp?.();
+      await transcriptMirror?.close();
+      await closeNoteCraft();
+      console.error(resolvedMirror.message);
+      return 1;
+    }
+    noteCraftTranscript = resolvedMirror.mirror;
+  }
+  const mirrors = [transcriptMirror, noteCraftTranscript].filter((mirror) => mirror !== undefined);
   const sidecar = new SidecarWriter(sidecarPath, {
     flushIntervalMs: DEFAULT_CONFIG.sidecarFlushIntervalMs,
-    ...(transcriptMirror === undefined ? {} : { onCommit: (content: string) => transcriptMirror.offer(content) }),
+    ...(mirrors.length === 0 ? {} : { onCommit: (content: string) => { for (const mirror of mirrors) mirror.offer(content); } }),
   });
   let exitCode = 0;
   let interruptCount = 0;
@@ -486,7 +555,7 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
       try {
         await sidecar.close();
       } finally {
-        await transcriptMirror?.close();
+        await Promise.all(mirrors.map((mirror) => mirror.close()));
       }
     }
     if (enhancer !== undefined) {
@@ -548,6 +617,7 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
     // Same reason, one layer out: the request socket keeps the event loop alive, so a
     // capture that threw would otherwise hang instead of exiting.
     closeApp?.();
+    await closeNoteCraft();
   }
 }
 
@@ -558,8 +628,8 @@ async function runEnhance(args: readonly string[], environment: NodeJS.ProcessEn
   const tierArg = argumentValue(args, "--tier") ?? "link";
   if (tierArg !== "tick" && tierArg !== "link") return usage("--tier must be tick or link.");
   const tier: AgentTier = tierArg;
-  const sinkArg = argumentValue(args, "--sink") ?? "markdown";
-  if (sinkArg !== "markdown" && sinkArg !== "google") return usage("--sink must be markdown or google.");
+  const sinkArg = sinkKind(args);
+  if (sinkArg === undefined) return usage(SINK_USAGE);
   const vault = resolve(argumentValue(args, "--vault") ?? process.cwd());
   const note = resolveFrom(vault, noteArg);
   const transcriptPath = resolveFrom(vault, transcriptArg);
@@ -575,6 +645,7 @@ async function runEnhance(args: readonly string[], environment: NodeJS.ProcessEn
     note, vault, sinkArg, args, environment, dryRun, DEFAULT_CONFIG.enhancement.standaloneTimeoutMs,
   );
   if (!resolved.ok) {
+    await closeNoteCraft();
     console.error(resolved.message);
     return 1;
   }
@@ -591,6 +662,7 @@ async function runEnhance(args: readonly string[], environment: NodeJS.ProcessEn
   } finally {
     await runner.dispose();
     resolved.closeApp?.();
+    await closeNoteCraft();
   }
 }
 
@@ -840,7 +912,7 @@ export const NOTES_TITLE_PREFIX = "notes-title: ";
 export async function createEnhanceRunner(
   note: string,
   vault: string,
-  sink: "markdown" | "google",
+  sink: SinkKind,
   args: readonly string[],
   environment: NodeJS.ProcessEnv,
   dryRun: boolean,
@@ -880,6 +952,19 @@ export async function createEnhanceRunner(
     if (!resolved.ok) {
       // The agent was built first, so the request socket is already open on this path and
       // there is no runner about to be returned that would carry it out to a caller.
+      closeApp?.();
+      return { ok: false, message: resolved.message };
+    }
+    resolvedSink = resolved.sink;
+  } else if (sink === "notecraft") {
+    const { resolveNoteCraftSink } = await import("shorthand-core/notecraft");
+    const resolved = await resolveNoteCraftSink(note, environment, {
+      api: await noteCraft(args, environment),
+      ...noteCraftSection(args),
+      ...(startedAt === undefined ? {} : { startedAt }),
+      onRenamed: (name) => console.error(`${NOTES_TITLE_PREFIX}${name}`),
+    });
+    if (!resolved.ok) {
       closeApp?.();
       return { ok: false, message: resolved.message };
     }

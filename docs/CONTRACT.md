@@ -20,13 +20,14 @@ Core's side of the deal is narrow and worth stating up front:
 
 The package's `exports` map is the boundary, and it is enforced at resolution time — `tsc`,
 `esbuild` and Node all honour it, so a deep import fails to resolve rather than merely being
-frowned upon. There are four entry points.
+frowned upon. There are five entry points.
 
 | Specifier | Contains | Who imports it |
 | --- | --- | --- |
 | `shorthand-core` | The ports and the engine: `EnhanceRunner`, `NoteSink`, `SidecarStore` and their result types, `Section`, `StreamClient`, `ShorthandControl`, `TranscriptStore`, `SidecarWriter`, the agent clients and configuration helpers (`CORE_VERSION`, `DEFAULT_CONFIG`, `detectShorthandExecutable`, `requestSocketDiscoveryPath`); and the app request socket — `ShorthandAppClient`, `AppUnavailableError`, `APP_PROTOCOL_VERSION`, `createAppFetch`, `createAppWebSocketConstructor`, `readDiscovery`, `llmEndpointOrigin`, `APP_MANAGED_API_KEY`, with `AppClientLike`, `AppCredentialSlot`, `AppCredentialStatus`, `AppUnavailableReason`, `AppEvent`, `ShorthandAppClientOptions`, `RequestSocketDiscovery`, `AppWebSocketConstructor`, `AppWebSocketLike`, `AppWebSocketEvent`, `LlmProfile` and `LlmProviderId` | Every consumer |
 | `shorthand-core/markdown` | The reference `MarkdownNoteSink`; the transport-free document codec (`readMarkdownDocument`, `updateMarkdownDocument`, `scaffoldMarkdownDocument` and result/edit types); and note-scaffolding helpers (`locateAiBlock`, `transcriptWikilink`, `ensureNoteScaffold`, `linkTranscriptFrontmatter`, `buildNoteScaffold`) | Markdown consumers only. **An API sink must not import this.** |
 | `shorthand-core/google` | The Google Docs sink and the pieces it needs: `GoogleDocsNoteSink`, `GOOGLE_DOCS_SCOPE`, `GoogleApiDocsClient` and its API types, the credentials reader — `FileTokenProvider`, `credentialsPath`, `readCredentials`, `GoogleCredentials`, `CredentialsReadResult`, `FileTokenProviderOptions` — and `resolveGoogleDocsSink`/`ResolveGoogleSinkOptions`/`ResolveGoogleSinkResult`, which mints or reuses a per-capture tab and constructs the sink | Google Docs consumers only. **A Markdown or other API sink must not import this.** Core reads the credentials file and never writes it; see §5.4 |
+| `shorthand-core/notecraft` | The NoteCraft sink and what it needs: `NoteCraftNoteSink`, `NoteCraftCommandApi` over `NoteCraftMcpClient` (which starts `notecraft-cli mcp` and speaks MCP to it over stdio), `openNoteCraft`, `resolveNoteCraftSink`/`resolveNoteCraftTarget`, which make or reuse a page per capture, the page codec `parseNoteCraftPage`/`renderNoteCraftPage`, and the transcript-page mirror | NoteCraft consumers only. It imports neither the Markdown nor the Google entry |
 | `shorthand-core/testing` | The executable contracts. For the sink port: `NOTE_SINK_CONFORMANCE_SCENARIOS`, `describeNoteSinkConformance`, `SinkHarness`, `SinkHarnessFactory`, `SinkConformanceScenario`, `SinkConformanceSupport`, `ConformanceTestPrimitives`. For Google credentials: `GOOGLE_CREDENTIALS_CONFORMANCE_SCENARIOS`, `describeGoogleCredentialsConformance`, `GOOGLE_CREDENTIALS_FIXTURES`, `CredentialsWriterHarness`, `CredentialsHarnessFactory`, `CredentialsFixture`, `CredentialsGoldenFixture`, `CredentialsConformanceScenario`, and `CredentialsConformanceSupport` | Any sink's test suite; any writer of the Google credentials file |
 
 `parseTemplateSections` is on the root entry point rather than `shorthand-core/markdown`
@@ -130,7 +131,7 @@ export interface NoteSink {
   /** Human-readable target, for status and logs. */
   readonly describe: string;
   /** What the target can display. Absent means "obsidian". */
-  readonly noteFormat?: "obsidian" | "google-docs";
+  readonly noteFormat?: "obsidian" | "google-docs" | "notecraft";
 }
 
 type SinkSnapshot = Readonly<{
@@ -253,7 +254,10 @@ the field is absent, asks for Obsidian-flavoured Markdown: tables, callouts, hig
 `"google-docs"` asks only for what `GoogleDocsNoteSink`'s renderer converts to native Docs
 formatting: bulleted, numbered and nested lists, checklists, level-three headings, tables,
 callouts (drawn as a shaded one-cell table), bold, italic, strikethrough, highlights, links, and
-date chips, written `@date(YYYY-MM-DD)`, a syntax only this format uses. A sink whose target
+date chips, written `@date(YYYY-MM-DD)`, a syntax only this format uses. `"notecraft"` asks for
+what a NoteCraft Markdown page (its `cmgfm` format) shows: GitHub Markdown lists, task lists,
+level-three headings, tables, bold, italic, strikethrough and links, with no callouts,
+highlights, wikilinks or HTML. A sink whose target
 renders some other subset should pick the format
 whose prompt asks for no more than it can show. A user's own guidance replaces the whole editorial
 half, so this field changes nothing when one is set.

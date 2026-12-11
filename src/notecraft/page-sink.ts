@@ -116,7 +116,8 @@ export class NoteCraftNoteSink implements NoteSink {
       return { status: "error", error: sinkError("invalid-content", "Section heading must not be empty") };
     }
     const page = await this.#load();
-    if (!page.ok) return { status: "error", error: page.error };
+    // A busy page is retried by core; reported as an error, the write would be dropped.
+    if (!page.ok) return page.error.code === "busy" ? { status: "busy" } : { status: "error", error: page.error };
     const current = page.value.body;
     // Stale outranks equality (docs/CONTRACT.md §2.2).
     if (revisionOf(current) !== expectedRevision) return { status: "stale" };

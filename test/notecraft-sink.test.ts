@@ -45,8 +45,8 @@ describeNoteSinkConformance(
 
 describe("NoteCraft page Markdown", () => {
   test("sections round-trip through a page with status lines above them", () => {
-    const body = renderPage(SECTIONS, ["📝 Taking notes", "Thu, Dec 11, 2026 · Started 9:00 AM"]);
-    expect(body.startsWith("📝 Taking notes\n\nThu, Dec 11")).toBe(true);
+    const body = renderPage(SECTIONS, ["📝 Taking notes", "Fri, Dec 11, 2026 · Started 9:00 AM"]);
+    expect(body.startsWith("📝 Taking notes\n\nFri, Dec 11")).toBe(true);
     expect(parsePage(body)).toEqual(SECTIONS);
   });
 
@@ -85,7 +85,7 @@ describe("NoteCraftNoteSink", () => {
     await sink.finish("complete");
     const body = api.pageBody(page) ?? "";
     expect(body).toContain("✅ Notes complete · 9:42 AM");
-    expect(body).toContain("Thu, Dec 11, 2026 · Started 9:00 AM · 42 min");
+    expect(body).toContain("Fri, Dec 11, 2026 · Started 9:00 AM · 42 min");
     expect(body).not.toContain("Taking notes");
     expect(parsePage(body)).toEqual(SECTIONS);
   });

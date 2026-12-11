@@ -1,5 +1,4 @@
-import type { Section } from "../note/markers.js";
-import { SIDECAR_SENTINEL } from "../note/sidecar.js";
+import { transcriptSections } from "../note/transcript-sections.js";
 import { resolveCaptureTarget, writeCaptureState, type ResolveGoogleSinkOptions } from "./capture-sink.js";
 import type { DocsApiError, GoogleDocsApi } from "./docs-client.js";
 import { renderSections } from "./renderer.js";
@@ -17,6 +16,8 @@ import { findTab, writeTab } from "./tab-writer.js";
  * Its id is kept in the same `captures/<id>.json` state as the notes tab, so a resumed
  * capture keeps writing the same tab.
  */
+
+export { transcriptSections };
 
 export const TRANSCRIPT_TAB_TITLE = "Transcript";
 
@@ -146,37 +147,4 @@ export class GoogleTranscriptMirror {
       }, error.retryAfterMs ?? this.#options.intervalMs);
     }
   }
-}
-
-/**
- * The sidecar's Markdown as sections for the Docs renderer: one per `## ` heading
- * (connection and session, or a resume marker), with the file's own header and its
- * Obsidian callout syntax dropped, since Docs shows neither.
- */
-export function transcriptSections(sidecarContent: string): readonly Section[] {
-  const sections: Section[] = [];
-  let current: { heading: string; lines: string[] } | undefined;
-  for (const line of sidecarContent.split(/\r?\n/)) {
-    if (line.startsWith("## ")) {
-      if (current !== undefined) sections.push(toSection(current));
-      current = { heading: line.slice(3).trim(), lines: [] };
-      continue;
-    }
-    if (current === undefined) continue;
-    current.lines.push(plainLine(line));
-  }
-  if (current !== undefined) sections.push(toSection(current));
-  return sections;
-}
-
-function toSection(current: { heading: string; lines: string[] }): Section {
-  return { heading: current.heading, markdown: current.lines.join("\n").trim() };
-}
-
-function plainLine(line: string): string {
-  if (line === SIDECAR_SENTINEL) return "";
-  const callout = /^>\s*\[![^\]]+\]\s*(.*)$/.exec(line);
-  if (callout !== null) return callout[1] === undefined || callout[1].length === 0 ? "" : `**${callout[1]}**`;
-  if (line.startsWith(">")) return line.replace(/^>\s?/, "");
-  return line;
 }

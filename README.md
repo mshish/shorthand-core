@@ -25,6 +25,7 @@ Public entry points:
 | `shorthand-core` | Capture, enhancement, and sink interfaces |
 | `shorthand-core/markdown` | Markdown note and scaffold support |
 | `shorthand-core/google` | Google Docs support and credential loading |
+| `shorthand-core/notecraft` | NoteCraft support, through NoteCraft's own MCP server |
 | `shorthand-core/testing` | Conformance tests for new sinks and the Google credentials writer |
 
 See [CONTRACT.md](docs/CONTRACT.md) before adding a new output target.
@@ -65,11 +66,13 @@ With `--sink google`, each meeting gets a new tab in the doc named in `google-cr
 
 Add `--google-transcript` to capture to keep a copy of the transcript in the same doc: a **Transcript** tab nested under the meeting's tab, or a top-level **Transcript** tab with `--google-document`. The sidecar file is still written; the tab is rewritten from it every 10 seconds and once more when capture ends.
 
+With `--sink notecraft`, each meeting gets a new page in [NoteCraft](https://github.com/AlienTechSoftware/notecraft). Core starts NoteCraft's MCP server (`notecraft-cli mcp`) in the background and writes through it, so NoteCraft's window doesn't need to be open; when it is, it shows the page filling in. Pages go in the **Meetings** section of a **Shorthand** notebook, made the first time. Pass `--notecraft-section <section>` to use another section, named by its titles as NoteCraft shows them (`Work/Meetings`) or by its path; `--notecraft-notebooks <folder>` to open another notebooks folder than NoteCraft's own; and `--notecraft-cli <path>` when `notecraft-cli` isn't on the `PATH` (the `NOTECRAFT_CLI` environment variable works too). Add `--notecraft-transcript` to keep the transcript on a **Transcript** page under the meeting's page. NoteCraft pages show GitHub Markdown, so the notes use lists, task lists, tables and bold labels rather than callouts, and the status lines and naming work as they do for Google Docs.
+
 Add `--assisted-notes` to capture when the recording is Shorthand's **Assisted notes** mode (one person thinking out loud rather than a meeting). The agent then follows the assisted-notes guidance instead of the meeting guidance.
 
-During capture with `--sink google`, two small grey lines at the top of the notes tab show that notes are being taken and when they last changed; when capture ends they say whether the notes finished or stopped early, and how long the recording ran. The agent also names the session, and the notes are renamed to the date and that name, like `2026-11-25 - Q1 pricing review`. Capture prints each new name on stderr as `notes-title: <name>`. With `--google-document`, the tab keeps its name and the host renames the file.
+During capture with `--sink google` or `notecraft`, two short status lines (small and grey in Google Docs) at the top of the notes tab show that notes are being taken and when they last changed; when capture ends they say whether the notes finished or stopped early, and how long the recording ran. The agent also names the session, and the notes are renamed to the date and that name, like `2026-11-25 - Q1 pricing review`. Capture prints each new name on stderr as `notes-title: <name>`. With `--google-document`, the tab keeps its name and the host renames the file.
 
-Pass `--guidance-file <path>` to capture or enhance to use your own note-taking prompt in place of the built-in one; an empty file means the built-in prompt. The safety rules around it are never replaceable. `shorthand-notes default-guidance [--assisted-notes] [--sink google]` prints the built-in prompt, to start your own from.
+Pass `--guidance-file <path>` to capture or enhance to use your own note-taking prompt in place of the built-in one; an empty file means the built-in prompt. The safety rules around it are never replaceable. `shorthand-notes default-guidance [--assisted-notes] [--sink google|notecraft]` prints the built-in prompt, to start your own from.
 
 `shorthand-notes models --backend claude|codex|cursor` prints that tool's models as one JSON line, `{"catalog": {...}}`, with `signedIn: false` when nobody is logged in to it. If the list can't be fetched at all, it prints `{"error": {"reason": ...}}` instead and exits 1; `reason` is `executable-not-found`, `spawn-failed`, `timeout`, or `protocol`. Pass the chosen model back to `capture` or `enhance` as `--claude-model`, `--codex-model`, or `--cursor-model`. For Claude Code and Codex, pass an effort from that model's catalog entry as `--claude-effort` or `--codex-effort`. Omit the effort flag for the provider's default.
 

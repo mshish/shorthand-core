@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { shorthandConfigDirectory } from "../config.js";
-import { NoteCraftCommandApi, parseNoteCraftTree, type NoteCraftApi } from "./api.js";
+import { NoteCraftCommandApi, parseNoteCraftTree, type NoteCraftApi, type NoteCraftTreeNode } from "./api.js";
 import { NoteCraftMcpClient } from "./mcp-client.js";
 import { NoteCraftNoteSink } from "./page-sink.js";
 
@@ -15,6 +15,13 @@ import { NoteCraftNoteSink } from "./page-sink.js";
  *
  * With no section given, meeting pages go in a "Meetings" section of a "Shorthand"
  * notebook, both made the first time they are needed and found by title after that.
+ *
+ * With a week given ("Dec 21 – Dec 27"), meetings are grouped by week the way the Google Docs
+ * weekly doc groups them under a tab per week: the page goes in a section of that title, made
+ * when missing, inside the notebook or section group the section option names (the "Shorthand"
+ * notebook when left out), and is named "Mon 12-21 - Title" rather than "2026-12-21 - Title".
+ * The week only places a page that has to be made: a resumed capture keeps writing the page it
+ * already has, whichever week it is in.
  */
 
 export const DEFAULT_NOTEBOOK_TITLE = "Shorthand";
@@ -49,6 +56,11 @@ export type ResolveNoteCraftSinkOptions = Readonly<{
    * out, the "Meetings" section of the "Shorthand" notebook.
    */
   section?: string;
+  /**
+   * The week's section title, such as "Dec 21 – Dec 27": pages go in that section of the
+   * notebook or section group `section` names, a section per week, as the doc comment above says.
+   */
+  week?: string;
   capturesDirectory?: string;
   /** When the capture started, for the notes' status lines and the date their name leads with. */
   startedAt?: Date;
@@ -91,6 +103,7 @@ export async function resolveNoteCraftSink(
     sink: new NoteCraftNoteSink({
       api: options.api,
       pagePath: resolved.target.pagePath,
+      ...(weekOf(options) === undefined ? {} : { titleStyle: "weekday" as const }),
       ...(options.startedAt === undefined ? {} : { startedAt: options.startedAt }),
       ...(options.onRenamed === undefined ? {} : { onRenamed: options.onRenamed }),
     }),
@@ -113,7 +126,13 @@ export async function resolveNoteCraftTarget(
     return { ok: true, target: { pagePath: saved.pagePath, statePath, state: saved } };
   }
 
-  const parent = section.length > 0 ? await chosenSection(api, section) : await defaultSection(api);
+  const week = weekOf(options);
+  const parent =
+    week !== undefined
+      ? await weekSection(api, section, week)
+      : section.length > 0
+        ? await chosenSection(api, section)
+        : await defaultSection(api);
   if (!parent.ok) return parent;
   const made = await api.createNode(parent.path, "page", basename(notePath, extname(notePath)));
   if (!made.ok) return { ok: false, message: `Could not make the notes page in NoteCraft: ${made.error.message}` };
@@ -122,14 +141,61 @@ export async function resolveNoteCraftTarget(
   return { ok: true, target: { pagePath: made.value, statePath, state } };
 }
 
+type Located = Readonly<{ ok: true; path: string }> | Readonly<{ ok: false; message: string }>;
+
 /**
  * The section or page `wanted` names: by its titles from the notebook down, or by its path.
  * Never made: a name that matches nothing is more likely a typo than a wish for a new section.
  */
-async function chosenSection(
+async function chosenSection(api: NoteCraftApi, wanted: string): Promise<Located> {
+  const found = await findNode(api, wanted, ["section", "page"]);
+  if (!found.ok) return found;
+  if (found.node === undefined) {
+    return { ok: false, message: `NoteCraft has no section called ${wanted}. Check the section in Shorthand's settings.` };
+  }
+  return { ok: true, path: found.node.path };
+}
+
+/**
+ * The week's section, made when missing, inside the notebook or section group `container`
+ * names, or the "Shorthand" notebook when it is empty. Found by title, so every meeting that
+ * week lands in the same section whichever capture made it.
+ */
+async function weekSection(api: NoteCraftApi, container: string, week: string): Promise<Located> {
+  let parent: string;
+  if (container.length > 0) {
+    const found = await findNode(api, container, ["notebook", "section-group", "section", "page"]);
+    if (!found.ok) return found;
+    if (found.node === undefined) {
+      return { ok: false, message: `NoteCraft has no notebook or section group called ${container}. Check the section in Shorthand's settings.` };
+    }
+    if (found.node.kind !== "notebook" && found.node.kind !== "section-group") {
+      return {
+        ok: false,
+        message: `Weekly sections go in a notebook or section group, and ${container} is a ${found.node.kind}. Check the section in Shorthand's settings.`,
+      };
+    }
+    parent = found.node.path;
+  } else {
+    const notebook = await defaultNotebook(api);
+    if (!notebook.ok) return notebook;
+    parent = notebook.path;
+  }
+  const listing = await api.tree(parent);
+  if (!listing.ok) return { ok: false, message: `Could not read NoteCraft's notebooks: ${listing.error.message}` };
+  const existing = parseNoteCraftTree(listing.value).find((node) => node.depth === 1 && node.kind === "section" && node.title === week);
+  if (existing !== undefined) return { ok: true, path: existing.path };
+  const made = await api.createNode(parent, "section", week);
+  if (!made.ok) return { ok: false, message: `Could not make the ${week} section in NoteCraft: ${made.error.message}` };
+  return { ok: true, path: made.value };
+}
+
+/** The first node of one of `kinds` that `wanted` names by its titles (any case) or its path. */
+async function findNode(
   api: NoteCraftApi,
   wanted: string,
-): Promise<Readonly<{ ok: true; path: string }> | Readonly<{ ok: false; message: string }>> {
+  kinds: readonly string[],
+): Promise<Readonly<{ ok: true; node: NoteCraftTreeNode | undefined }> | Readonly<{ ok: false; message: string }>> {
   const listing = await api.tree();
   if (!listing.ok) return { ok: false, message: `Could not read NoteCraft's notebooks: ${listing.error.message}` };
   const byTitles = wanted
@@ -141,10 +207,23 @@ async function chosenSection(
   for (const node of parseNoteCraftTree(listing.value)) {
     titles.length = node.depth;
     titles.push(node.title.trim().toLowerCase());
-    if (node.kind !== "section" && node.kind !== "page") continue;
-    if (node.path === wanted || titles.join("/") === byTitles) return { ok: true, path: node.path };
+    if (!kinds.includes(node.kind)) continue;
+    if (node.path === wanted || titles.join("/") === byTitles) return { ok: true, node };
   }
-  return { ok: false, message: `NoteCraft has no section called ${wanted}. Check the section in Shorthand's settings.` };
+  return { ok: true, node: undefined };
+}
+
+/** The "Shorthand" notebook, made when missing. */
+async function defaultNotebook(api: NoteCraftApi): Promise<Located> {
+  const listing = await api.tree();
+  if (!listing.ok) return { ok: false, message: `Could not read NoteCraft's notebooks: ${listing.error.message}` };
+  const found = parseNoteCraftTree(listing.value).find(
+    (node) => node.depth === 0 && node.kind === "notebook" && node.title === DEFAULT_NOTEBOOK_TITLE,
+  );
+  if (found !== undefined) return { ok: true, path: found.path };
+  const notebook = await api.createNotebook(DEFAULT_NOTEBOOK_TITLE);
+  if (!notebook.ok) return { ok: false, message: `Could not make the ${DEFAULT_NOTEBOOK_TITLE} notebook in NoteCraft: ${notebook.error.message}` };
+  return { ok: true, path: notebook.value };
 }
 
 /**
@@ -185,6 +264,11 @@ async function defaultSection(api: NoteCraftApi): Promise<Readonly<{ ok: true; p
 export async function writeNoteCraftCaptureState(statePath: string, state: NoteCraftCaptureState): Promise<void> {
   await mkdir(dirname(statePath), { recursive: true });
   await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+}
+
+function weekOf(options: ResolveNoteCraftSinkOptions): string | undefined {
+  const week = options.week?.trim();
+  return week === undefined || week.length === 0 ? undefined : week;
 }
 
 /** Case-folded on Windows for the reason the Google resolver gives: NTFS ignores case. */

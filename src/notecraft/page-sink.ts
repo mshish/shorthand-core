@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Section } from "../note/markers.js";
-import { captureStatusLines, isoDate, type CaptureStatus } from "../note/capture-status.js";
+import { captureStatusLines, isoDate, weekdayDate, type CaptureStatus } from "../note/capture-status.js";
 import {
   busySinkError,
   sinkError,
@@ -21,6 +21,8 @@ export type NoteCraftNoteSinkOptions = Readonly<{
   describe?: string;
   /** When the capture started: the status line's date and start time, and the date a title leads with. */
   startedAt?: Date;
+  /** How the name leads: the date (default), or the weekday and day of month, for weekly sections. */
+  titleStyle?: "date" | "weekday";
   /** Rename the page when the agent names the meeting. On by default. */
   renamePage?: boolean;
   /** Called with the full name (date first) each time the agent names or renames the meeting. */
@@ -50,6 +52,7 @@ export class NoteCraftNoteSink implements NoteSink {
   readonly #pagePath: string;
   readonly #startedAt: Date;
   readonly #renamePage: boolean;
+  readonly #titleStyle: "date" | "weekday";
   readonly #onRenamed: ((name: string) => void) | undefined;
   readonly #now: () => Date;
   readonly #locale: string | undefined;
@@ -65,6 +68,7 @@ export class NoteCraftNoteSink implements NoteSink {
     this.#now = options.now ?? (() => new Date());
     this.#startedAt = options.startedAt ?? this.#now();
     this.#renamePage = options.renamePage ?? true;
+    this.#titleStyle = options.titleStyle ?? "date";
     this.#onRenamed = options.onRenamed;
     this.#locale = options.locale;
     this.#timeZone = options.timeZone;
@@ -88,11 +92,15 @@ export class NoteCraftNoteSink implements NoteSink {
     await this.#rewriteStatus();
   }
 
-  /** Names the page "2026-12-11 - Q1 pricing review": the date first, so pages sort by day. */
+  /**
+   * Names the page "2026-12-11 - Q1 pricing review": the date first, so pages sort by day. In a
+   * weekly section, "Fri 12-11 - Q1 pricing review", as the Google Docs weekly doc names its tabs.
+   */
   async setTitle(title: string): Promise<void> {
     const trimmed = title.trim();
     if (trimmed.length === 0) return;
-    const name = `${isoDate(this.#startedAt, this.#timeZone)} - ${trimmed}`;
+    const lead = this.#titleStyle === "weekday" ? weekdayDate(this.#startedAt, this.#timeZone) : isoDate(this.#startedAt, this.#timeZone);
+    const name = `${lead} - ${trimmed}`;
     if (name === this.#name) return;
     if (this.#renamePage) {
       // NoteCraft keeps a renamed page's folder, so the path this sink holds stays good.

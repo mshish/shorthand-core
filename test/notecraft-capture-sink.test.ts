@@ -104,6 +104,70 @@ describe("resolveNoteCraftSink", () => {
       await resolved.sink.write([{ heading: "Summary", markdown: "Done." }], read.value.revision);
       expect(parsePage(api.pageBody(resolved.sink.pagePath) ?? "")).toEqual([{ heading: "Summary", markdown: "Done." }]);
     }));
+
+  test("weekly: a section per week in the Shorthand notebook, shared by that week's meetings", () =>
+    withCaptures(async (capturesDirectory) => {
+      const api = new FakeNoteCraft();
+      const week = "Dec 21 – Dec 27";
+      const first = await resolveNoteCraftTarget("/a.md", {}, { api, capturesDirectory, week });
+      const second = await resolveNoteCraftTarget("/b.md", {}, { api, capturesDirectory, week });
+      const next = await resolveNoteCraftTarget("/c.md", {}, { api, capturesDirectory, week: "Dec 28 – Jan 3" });
+      if (!first.ok || !second.ok || !next.ok) throw new Error("resolve");
+      const listing = await api.tree();
+      if (!listing.ok) throw new Error("tree");
+      expect(listing.value).toContain("Shorthand  [notebook]");
+      expect(listing.value).toContain(`  ${week}  [section]`);
+      expect(listing.value).toContain("  Dec 28 – Jan 3  [section]");
+      expect(listing.value).not.toContain("Meetings");
+      const weekPath = first.target.pagePath.slice(0, first.target.pagePath.lastIndexOf("/"));
+      expect(second.target.pagePath.startsWith(`${weekPath}/`)).toBe(true);
+      expect(next.target.pagePath.startsWith(`${weekPath}/`)).toBe(false);
+      expect(api.calls.filter((call) => call === `node.create section ${week}`)).toHaveLength(1);
+    }));
+
+  test("weekly: the week sections go in a named notebook or section group", () =>
+    withCaptures(async (capturesDirectory) => {
+      const api = new FakeNoteCraft();
+      const notebook = api.addNotebook("Work");
+      const group = api.addNode(notebook, "section-group", "Meetings");
+      const resolved = await resolveNoteCraftTarget(NOTE, {}, { api, capturesDirectory, section: "work/meetings", week: "Dec 21 – Dec 27" });
+      if (!resolved.ok) throw new Error(resolved.message);
+      expect(resolved.target.pagePath.startsWith(`${group}/`)).toBe(true);
+      expect(api.calls.filter((call) => call.startsWith("notebook.create"))).toEqual([]);
+    }));
+
+  test("weekly: a section named as the place for weeks is refused with a reason", () =>
+    withCaptures(async (capturesDirectory) => {
+      const api = new FakeNoteCraft();
+      api.addNode(api.addNotebook("Work"), "section", "Calls");
+      const refused = await resolveNoteCraftTarget(NOTE, {}, { api, capturesDirectory, section: "Work/Calls", week: "Dec 21 – Dec 27" });
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.message).toContain("Weekly sections go in a notebook or section group, and Work/Calls is a section");
+    }));
+
+  test("resuming keeps writing the note's page, even in a later week", () =>
+    withCaptures(async (capturesDirectory) => {
+      const api = new FakeNoteCraft();
+      const first = await resolveNoteCraftTarget(NOTE, {}, { api, capturesDirectory, week: "Dec 21 – Dec 27" });
+      const resumed = await resolveNoteCraftTarget(NOTE, {}, { api, capturesDirectory, week: "Dec 28 – Jan 3" });
+      if (!first.ok || !resumed.ok) throw new Error("resolve");
+      expect(resumed.target.pagePath).toBe(first.target.pagePath);
+      expect(api.calls.filter((call) => call.startsWith("node.create"))).toHaveLength(2);
+    }));
+
+  test("weekly pages are named by weekday", () =>
+    withCaptures(async (capturesDirectory) => {
+      const api = new FakeNoteCraft();
+      const resolved = await resolveNoteCraftSink(NOTE, {}, {
+        api,
+        capturesDirectory,
+        week: "Dec 21 – Dec 27",
+        startedAt: new Date("2026-12-22T14:00:00Z"),
+      });
+      if (!resolved.ok) throw new Error(resolved.message);
+      await resolved.sink.setTitle("Roadmap");
+      expect(api.titleOf(resolved.sink.pagePath)).toMatch(/^Tue 12-22 - Roadmap$/);
+    }));
 });
 
 describe("resolveNoteCraftTranscriptMirror", () => {

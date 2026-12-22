@@ -347,7 +347,7 @@ describe("shorthand-notes CLI", () => {
       "enhance", "--vault", vault, "--note", "meeting.md", "--transcript", "transcript.md", "--sink", "notion",
     ]);
     expect(result.code).toBe(2);
-    expect(result.stderr).toContain("--sink must be markdown or google.");
+    expect(result.stderr).toContain("--sink must be markdown, google or notecraft.");
   });
 
   test("capture --enhance rejects an invalid --sink value", async () => {
@@ -358,7 +358,7 @@ describe("shorthand-notes CLI", () => {
       "capture", "--vault", vault, "--note", "meeting.md", "--enhance", "--sink", "notion",
     ]);
     expect(result.code).toBe(2);
-    expect(result.stderr).toContain("--sink must be markdown or google.");
+    expect(result.stderr).toContain("--sink must be markdown, google or notecraft.");
   });
 
   test("enhance --sink google fails clearly, without naming any consumer app, when no Google credentials are configured", async () => {

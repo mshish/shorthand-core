@@ -50,8 +50,9 @@ export type NoteTakingMode = "meeting" | "assisted-notes";
  * What a sink can display. Obsidian renders Obsidian-flavoured Markdown in full; Google Docs
  * gets only what `src/google/renderer.ts` turns into Docs formatting, so asking the model for
  * anything else there (a code block, a wikilink) leaves its syntax as literal text in the doc.
+ * NoteCraft renders GitHub-flavoured Markdown without Obsidian's callouts or highlights.
  */
-export type NoteFormat = "obsidian" | "google-docs";
+export type NoteFormat = "obsidian" | "google-docs" | "notecraft";
 
 const WRITING_PRINCIPLES = `Apply these instructions to every section and every pass.
 
@@ -87,15 +88,30 @@ const GOOGLE_DOCS_PRESENTATION = `Google Docs presentation:
 * Keep the hierarchy easy to scan. The host renders each returned section heading at level two, so use level-three headings only when a section truly needs subsections.
 * Omit empty, redundant, or speculative sections. Choose the structure that best fits the material instead of forcing a fixed template.`;
 
+/** What NoteCraft's Markdown pages (cmgfm) show as formatting; keep in step with its editor. */
+const NOTECRAFT_PRESENTATION = `NoteCraft presentation:
+* The note is shown as a page in NoteCraft, a OneNote-style notebook app, not Obsidian. Write GitHub-flavoured Markdown using these constructs, which NoteCraft shows as formatting: bulleted lists (\`*\`), numbered lists (\`1.\`), nested list items (indent four spaces per level), task lists (\`* [ ]\` for an open item, \`* [x]\` for a done one), level-three headings (\`###\`), compact Markdown tables, **bold**, *italic*, ~~strikethrough~~, and [links](https://example.com).
+* NoteCraft has no callouts, highlighting, or wikilinks, so never use \`> [!type]\` callouts, \`==highlighting==\`, \`[[wikilinks]]\`, raw HTML, or plain blockquotes; they appear as literal text or as a bare quote.
+* Prefer nested outlines, compact tables, numbered steps, and task lists over prose paragraphs. Use a prose paragraph only when it preserves nuance better than a structured block, and keep it to one or two short sentences.
+* Use \`*\` for every unordered-list and nested-outline item. Never start an unordered-list item with \`-\` or an em dash.
+* Write genuine action items as tasks using \`* [ ]\`. Include a bold owner or due date when known; omit unknown fields rather than inventing them. Do not turn observations, ideas, or unresolved questions into tasks.
+* Use a compact Markdown table when it makes a comparison, set of options, responsibilities, timeline, or other repeated fields easier to scan. Do not use a table for prose that reads better as an outline. A cell holds one line of text with inline formatting, never a list.
+* A useful table may contain gaps. When the source does not provide a cell's value, use an explicit neutral placeholder such as \`Not discussed\` or \`Unknown\`; use \`TBD\` only when the conversation clearly treats the value as pending. Never invent a value to complete a table or abandon an otherwise useful table merely because some cells are unknown.
+* Lead a section with a bold **Summary:**, **Risk:**, or **Open question:** label where a callout would otherwise mark the central takeaway, a blocker, or an unresolved issue. Use **bold** for labels and decisions. Never use emoji as decoration.
+* Keep the hierarchy easy to scan. The host renders each returned section heading at level two, so use level-three headings only when a section truly needs subsections.
+* Omit empty, redundant, or speculative sections. Choose the structure that best fits the material instead of forcing a fixed template.`;
+
 const PRESENTATION: Record<NoteFormat, string> = {
   "obsidian": OBSIDIAN_PRESENTATION,
   "google-docs": GOOGLE_DOCS_PRESENTATION,
+  "notecraft": NOTECRAFT_PRESENTATION,
 };
 
 /** The structures each format's notes default to, named in the mode voices below. */
 const DEFAULT_SHAPE: Record<NoteFormat, string> = {
   "obsidian": "a concise outline, task list, table, or semantic callout",
   "google-docs": "a concise outline, checklist, table, or callout",
+  "notecraft": "a concise outline, task list, or table",
 };
 
 function meetingGuidance(format: NoteFormat): string {

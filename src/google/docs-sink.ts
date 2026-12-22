@@ -2,6 +2,7 @@ import { CALLOUT_FILLS, renderSections, type CalloutType, type RenderedSections,
 import { findTab, writeTab, type TabWriteResult } from "./tab-writer.js";
 import type { DocsApiError, DocsBlock, DocsParagraph, DocsTab, DocsTable, GoogleDocsApi } from "./docs-client.js";
 import type { Section } from "../note/markers.js";
+import { captureStatusLines, isoDate, weekdayDate, type CaptureStatus } from "../note/capture-status.js";
 import {
   busySinkError,
   sinkError,
@@ -36,10 +37,7 @@ export type GoogleDocsNoteSinkOptions = Readonly<{
   timeZone?: string;
 }>;
 
-/** The site the status line's "by Shorthand" links to. */
-export const SHORTHAND_SITE_URL = "https://shorthand.ing";
-
-type CaptureStatus = { state: "running"; updatedAt: Date } | { state: NoteCaptureOutcome; endedAt: Date };
+export { SHORTHAND_SITE_URL } from "../note/capture-status.js";
 
 /**
  * The Google Docs `NoteSink`: an AI-owned tab inside a shared Doc, addressed
@@ -187,63 +185,8 @@ export class GoogleDocsNoteSink implements NoteSink {
   }
 
   #preamble(): readonly string[] {
-    const status = this.#status;
-    if (status === undefined) return [];
-    const time = (date: Date) => formatTime(date, this.#locale, this.#timeZone);
-    const started = `${formatDay(this.#startedAt, this.#locale, this.#timeZone)} · Started ${time(this.#startedAt)}`;
-    if (status.state === "running") {
-      return [`📝 Taking notes · Updated ${time(status.updatedAt)} · by [Shorthand](${SHORTHAND_SITE_URL})`, started];
-    }
-    const length = formatDuration(status.endedAt.getTime() - this.#startedAt.getTime());
-    const headline = status.state === "complete" ? `✅ Notes complete · ${time(status.endedAt)}` : `⚠️ Notes stopped early · ${time(status.endedAt)}`;
-    return [headline, `${started} · ${length}`];
+    return captureStatusLines(this.#status, this.#startedAt, { locale: this.#locale, timeZone: this.#timeZone });
   }
-}
-
-function formatTime(date: Date, locale: string | undefined, timeZone: string | undefined): string {
-  return new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit", ...(timeZone === undefined ? {} : { timeZone }) }).format(date);
-}
-
-function formatDay(date: Date, locale: string | undefined, timeZone: string | undefined): string {
-  return new Intl.DateTimeFormat(locale, {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    ...(timeZone === undefined ? {} : { timeZone }),
-  }).format(date);
-}
-
-/** The local calendar date as YYYY-MM-DD, whatever the locale writes dates as. */
-function isoDate(date: Date, timeZone: string | undefined): string {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    ...(timeZone === undefined ? {} : { timeZone }),
-  }).formatToParts(date);
-  const part = (type: string) => parts.find((entry) => entry.type === type)?.value ?? "";
-  return `${part("year")}-${part("month")}-${part("day")}`;
-}
-
-/** "Mon 11-30": English day abbreviation, month and day unpadded, no year. */
-function weekdayDate(date: Date, timeZone: string | undefined): string {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    weekday: "short",
-    month: "numeric",
-    day: "numeric",
-    ...(timeZone === undefined ? {} : { timeZone }),
-  }).formatToParts(date);
-  const part = (type: string) => parts.find((entry) => entry.type === type)?.value ?? "";
-  return `${part("weekday")} ${part("month")}-${part("day")}`;
-}
-
-function formatDuration(milliseconds: number): string {
-  const minutes = Math.max(1, Math.round(milliseconds / 60_000));
-  if (minutes < 60) return `${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return rest === 0 ? `${hours} hr` : `${hours} hr ${rest} min`;
 }
 
 /**

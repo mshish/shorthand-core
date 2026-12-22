@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, extname, join } from "node:path";
 import { shorthandConfigDirectory } from "../config.js";
+import { captureIdFor, readCaptureStateFile, writeCaptureStateFile } from "../note/capture-state.js";
 import { GoogleApiDocsClient, type GoogleDocsApi } from "./docs-client.js";
 import { GoogleDocsNoteSink, type TabTitleStyle } from "./docs-sink.js";
 import { credentialsPath as defaultCredentialsPath, FileTokenProvider, readCredentials } from "./file-token-provider.js";
@@ -198,50 +197,19 @@ function nonBlank(value: string | undefined): string | undefined {
 }
 
 export async function writeCaptureState(statePath: string, state: CaptureState): Promise<void> {
-  await mkdir(dirname(statePath), { recursive: true });
-  await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  await writeCaptureStateFile(statePath, state);
 }
 
-/**
- * NTFS is case-insensitive but case-preserving, so two invocations of the
- * same note differing only by path case must reach the same id on Windows —
- * otherwise a crash-resume with a differently-cased path would silently mint
- * a second tab. Other platforms are case-sensitive; lowercasing there would
- * wrongly collide two different files.
- */
-function captureIdFor(notePath: string): string {
-  const resolved = resolve(notePath);
-  const normalized = process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  return createHash("sha256").update(normalized).digest("hex");
-}
-
-/**
- * A missing or unparseable state file is a cache miss, not a failure — this
- * always resolves to `undefined` rather than throwing or rejecting, so a
- * corrupt file (this is a disposable cache, not authoritative data) never
- * surfaces as an error to the caller.
- */
+/** The saved tab for this note, when it is in the same doc; anything else is a cache miss. */
 async function reusableState(statePath: string, documentId: string): Promise<CaptureState | undefined> {
-  let raw: string;
-  try {
-    raw = await readFile(statePath, "utf8");
-  } catch {
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(raw) as Partial<CaptureState>;
-    if (parsed.documentId === documentId && typeof parsed.tabId === "string" && parsed.tabId.length > 0) {
-      return {
-        documentId,
-        tabId: parsed.tabId,
-        createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date().toISOString(),
-        ...(typeof parsed.transcriptTabId === "string" && parsed.transcriptTabId.length > 0
-          ? { transcriptTabId: parsed.transcriptTabId }
-          : {}),
-      };
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  }
+  const parsed = (await readCaptureStateFile(statePath)) as Partial<CaptureState> | undefined;
+  if (parsed?.documentId !== documentId || typeof parsed.tabId !== "string" || parsed.tabId.length === 0) return undefined;
+  return {
+    documentId,
+    tabId: parsed.tabId,
+    createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date().toISOString(),
+    ...(typeof parsed.transcriptTabId === "string" && parsed.transcriptTabId.length > 0
+      ? { transcriptTabId: parsed.transcriptTabId }
+      : {}),
+  };
 }

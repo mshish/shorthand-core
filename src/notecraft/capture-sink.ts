@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, extname, join } from "node:path";
 import { shorthandConfigDirectory } from "../config.js";
+import { captureIdFor, readCaptureStateFile, writeCaptureStateFile } from "../note/capture-state.js";
 import { NoteCraftCommandApi, parseNoteCraftTree, type NoteCraftApi, type NoteCraftTreeNode } from "./api.js";
 import { NoteCraftMcpClient } from "./mcp-client.js";
 import { NoteCraftNoteSink } from "./page-sink.js";
@@ -262,8 +261,7 @@ async function defaultSection(api: NoteCraftApi): Promise<Readonly<{ ok: true; p
 }
 
 export async function writeNoteCraftCaptureState(statePath: string, state: NoteCraftCaptureState): Promise<void> {
-  await mkdir(dirname(statePath), { recursive: true });
-  await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  await writeCaptureStateFile(statePath, state);
 }
 
 function weekOf(options: ResolveNoteCraftSinkOptions): string | undefined {
@@ -271,33 +269,16 @@ function weekOf(options: ResolveNoteCraftSinkOptions): string | undefined {
   return week === undefined || week.length === 0 ? undefined : week;
 }
 
-/** Case-folded on Windows for the reason the Google resolver gives: NTFS ignores case. */
-function captureIdFor(notePath: string): string {
-  const resolved = resolve(notePath);
-  const normalized = process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  return createHash("sha256").update(normalized).digest("hex");
-}
-
-/** A missing or unreadable state file is a cache miss, never an error. */
+/** The saved page for this note, when it was made under the same section option. */
 async function savedState(statePath: string, section: string): Promise<NoteCraftCaptureState | undefined> {
-  let raw: string;
-  try {
-    raw = await readFile(statePath, "utf8");
-  } catch {
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(raw) as Partial<NoteCraftCaptureState>;
-    if (parsed.section !== section || typeof parsed.pagePath !== "string" || parsed.pagePath.length === 0) return undefined;
-    return {
-      section,
-      pagePath: parsed.pagePath,
-      createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date().toISOString(),
-      ...(typeof parsed.transcriptPagePath === "string" && parsed.transcriptPagePath.length > 0
-        ? { transcriptPagePath: parsed.transcriptPagePath }
-        : {}),
-    };
-  } catch {
-    return undefined;
-  }
+  const parsed = (await readCaptureStateFile(statePath)) as Partial<NoteCraftCaptureState> | undefined;
+  if (parsed?.section !== section || typeof parsed.pagePath !== "string" || parsed.pagePath.length === 0) return undefined;
+  return {
+    section,
+    pagePath: parsed.pagePath,
+    createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date().toISOString(),
+    ...(typeof parsed.transcriptPagePath === "string" && parsed.transcriptPagePath.length > 0
+      ? { transcriptPagePath: parsed.transcriptPagePath }
+      : {}),
+  };
 }

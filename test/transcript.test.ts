@@ -112,8 +112,24 @@ describe("TranscriptStore", () => {
     const partials = me.flatMap((_, index) => [["me", me.slice(0, index + 1).join(" ")], ["them", them.slice(0, index + 1).join(" ")]] as const);
     const turns = me.flatMap((line, index) => [`Me: ${line}`, `Them: ${them[index]}`]);
     expect(sentWithFinal(partials, turns.join("\n"))).toBe("");
-    expect(sentWithFinal(partials, [...turns, "Me: Okay.", "Them: Answer 39 is yes. Dana owns it: refunds."].join("\n")))
+    expect(sentWithFinal(partials, [...turns, "Me: Okay.", "Them: Dana owns it: refunds."].join("\n")))
       .toEndWith("] Me: Okay.\nThem: Dana owns it: refunds.");
+  });
+
+  test("a phrase said before does not hide what is new around it", () => {
+    const before = "At the end of the day it ships. Yes. I think we should do that.";
+    expect(sentWithFinal([["me", before]], `${before} Cancel the March launch. Yes I think we should do that.`, "me"))
+      .toEndWith("] Cancel the March launch. Yes I think we should do that.");
+
+    const turns = ["Me: At the end of the day it ships.", "Them: Yes. I like that."];
+    const partials = [["me", "At the end of the day it ships."], ["them", "Yes. I like that."]] as const;
+    const added = ["Me: Refund Acme, because at the end of the day it is broken.", "Them: Yes."];
+    expect(sentWithFinal(partials, [...turns, ...added].join("\n"))).toEndWith(`] ${added.join("\n")}`);
+  });
+
+  test("a speaker the partials never had is sent whole, whatever the labels are called", () => {
+    const them = "The budget is approved and the hiring freeze is over.";
+    expect(sentWithFinal([["them", them]], `Tú: Perfecto, gracias.\nSistema: ${them}`)).toEndWith("] Tú: Perfecto, gracias.");
   });
 
   test("finds its place in a language written without spaces, even when the final changes script", () => {

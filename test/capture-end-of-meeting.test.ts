@@ -98,6 +98,16 @@ describe("a capture ends when its meeting does", () => {
     expect(await read(vault, "meeting.md")).toContain("Offline result");
   }, 10_000);
 
+  test("with its notes, when it began just as the stream said nothing was recording", async () => {
+    const vault = await vaultWith([{ steps: [
+      [0, [hello, idle, begin(1, "a")]], [20, partial(1, "We ship on Friday. ")], [20, final(1, "We ship on Friday.")],
+    ] }]);
+    const result = await capture(vault, ["--exit-after-session", "--enhance", "--agent-stub", FAKE_AGENT], 6_000);
+    expect(result.code).toBe(0);
+    expect(await read(vault, "transcript.md")).toContain("We ship on Friday.");
+    expect(await read(vault, "meeting.md")).toContain("Offline result");
+  }, 10_000);
+
   test("while a reconnect to the same recording carries on", async () => {
     const vault = await vaultWith([
       { steps: [[0, hello], [0, recording(1)], [0, begin(1, "a")], [30, partial(1, "First half. ")]], exit: 0 },

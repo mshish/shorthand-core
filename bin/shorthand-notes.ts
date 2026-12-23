@@ -573,8 +573,9 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
   const beginNotes = async () => {
     try {
       if (notesSink?.begin !== undefined) {
-        await notesSink.begin();
+        // Before it returns: a stop that cuts it off can find the status line already written.
         notesBegun = true;
+        await notesSink.begin();
       }
     } catch (error) {
       console.error(`Could not add the notes' status line: ${error instanceof Error ? error.message : String(error)}`);
@@ -607,8 +608,12 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
       await Promise.all(mirrors.map((mirror) => mirror.close()));
     }
     if (!sidecarComplete) exitCode = 1;
-    if (!forcedStop) await begun;
-    if (missedRecording) {
+    // A forced stop waits for it too, briefly: a status line that lands after the last one
+    // would say "Taking notes" for good.
+    const graceEnds = Date.now() + DEFAULT_CONFIG.enhancement.shutdownGraceMs;
+    await (forcedStop ? within(graceEnds - Date.now(), begun) : begun);
+    // A session can start in the moment between that snapshot and the stop it asked for.
+    if (missedRecording && !sessionSeen) {
       // Exit 0 would tell the host that notes were saved for a recording that has none, and
       // a closing pass has nothing to say. The last stderr line is the reason a host shows.
       exitCode = 1;
@@ -643,7 +648,7 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
         finalEnhancement = await Promise.race([
           close(),
           new Promise<undefined>((resolveTimeout) => {
-            graceTimer = setTimeout(() => resolveTimeout(undefined), DEFAULT_CONFIG.enhancement.shutdownGraceMs);
+            graceTimer = setTimeout(() => resolveTimeout(undefined), Math.max(0, graceEnds - Date.now()));
           }),
         ]).finally(() => {
           // Whichever side lost the race leaves something pending: a timer still waiting to
@@ -686,6 +691,13 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
     closeApp?.();
     await closeNoteCraft();
   }
+}
+
+/** Waits for `work`, but no longer than `milliseconds`. */
+async function within(milliseconds: number, work: Promise<unknown> | undefined): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, milliseconds); })]);
+  clearTimeout(timer);
 }
 
 async function runEnhance(args: readonly string[], environment: NodeJS.ProcessEnv): Promise<number> {

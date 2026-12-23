@@ -267,37 +267,59 @@ export function enhancementDelta(update: TranscriptUpdate): string {
 
 /** How many words in a row have to match before a place in the final counts as already sent. */
 const ANCHOR_WORDS = 4;
+/** How far ahead in what was sent the next match may be: past tidying, short of a phrase said again later. */
+const LONGEST_SKIP_WORDS = 400;
 
 /**
  * What the final says that the partials had not already sent. The two are not the same text:
  * the app tidies the final (filler words, punctuation, casing) and labels each turn when there
- * are two speakers. So the place is found by matching words; counting characters cuts mid-word,
- * and drops the last thing said when tidying made the final shorter.
+ * are two speakers. So the two are walked through together, word by word, and what is left
+ * after the last words they share is new. When they can't be matched up it sends more, not
+ * less: words the note taker sees twice do no harm, and words it never sees are missing from
+ * the notes.
  */
 function unsentTail(final: Readonly<{ text: string; speaker?: Speaker }>, sent: readonly SpeakerTranscript[]): string {
-  const lanes = sent.map((lane) => words(lane.text)).filter((lane) => lane.length > 0);
-  if (lanes.length === 0) return final.text;
-  if (final.speaker !== undefined || lanes.length === 1) {
-    // One speaker: the final carries on from wherever it matches the latest words sent.
-    const runs = new Map(lanes.flat().map((_, start, all) => [runAt(all, start), start]));
-    return tailAfter(final.text, (run) => runs.get(run));
+  const turns = final.speaker === undefined ? labelledTurns(final.text) : undefined;
+  if (turns === undefined) {
+    const said = words(final.text);
+    return tailFrom(final.text, said, matchUp(said, words(sent.map((lane) => lane.text).join(" "))).next);
   }
-  // The labels are translated, so nothing here knows which speaker a turn belongs to: a turn
-  // was sent if either speaker's partials have it. Anything after its last words sent is new.
-  const runs = new Set(lanes.flatMap((lane) => lane.map((_, start) => runAt(lane, start))));
-  return final.text
-    .split("\n")
+
+  // The labels are translated, so nothing says which speaker each one is: take the pairing
+  // under which more of the final matches.
+  const labels = [...new Set(turns.map((turn) => turn.label))];
+  const said = labels.map((label) => turns.filter((turn) => turn.label === label).flatMap((turn) => turn.words));
+  const lanes = [words(sent[0]?.text ?? ""), words(sent[1]?.text ?? "")];
+  const [first, second] = [[0, 1], [1, 0]].map((pairing) => said.map((list, index) => matchUp(list, lanes[pairing[index]!]!)));
+  const matched = (pairing: readonly MatchedUp[]) => pairing.reduce((total, match) => total + match.words, 0);
+  const best = matched(first!) >= matched(second!) ? first! : second!;
+
+  const passed = labels.map(() => 0);
+  return turns
     .map((turn) => {
-      const label = /^[^:]{1,40}: /.exec(turn)?.[0] ?? "";
-      const said = turn.slice(label.length);
-      const isShort = words(said).length < ANCHOR_WORDS;
-      const tail = isShort
-        ? (lanes.some((lane) => includesRun(lane, words(said))) ? "" : said)
-        : tailAfter(said, (run, start) => (runs.has(run) ? start : undefined));
-      return tail.length === 0 ? "" : label + tail;
+      const speaker = labels.indexOf(turn.label);
+      const alreadySent = best[speaker]!.next - passed[speaker]!;
+      passed[speaker]! += turn.words.length;
+      const tail = tailFrom(turn.text, turn.words, alreadySent);
+      return tail.length === 0 ? "" : `${turn.label}: ${tail}`;
     })
     .filter((turn) => turn.length > 0)
     .join("\n");
+}
+
+type Turn = Readonly<{ label: string; text: string; words: readonly Word[] }>;
+
+/** A two-speaker final's turns, one a line; undefined when it isn't laid out that way. */
+function labelledTurns(text: string): readonly Turn[] | undefined {
+  const turns: Turn[] = [];
+  for (const line of text.split("\n").filter((each) => each.trim().length > 0)) {
+    const label = /^([^:]{1,40}): /.exec(line)?.[1];
+    if (label === undefined) return undefined;
+    const said = line.slice(label.length + 2);
+    turns.push({ label, text: said, words: words(said) });
+  }
+  const labels = new Set(turns.map((turn) => turn.label)).size;
+  return labels === 1 || labels === 2 ? turns : undefined;
 }
 
 type Word = Readonly<{ key: string; end: number }>;
@@ -310,28 +332,40 @@ function words(text: string): readonly Word[] {
   return [...text.matchAll(WORD)].map((match) => ({ key: match[0].toLowerCase(), end: match.index + match[0].length }));
 }
 
+type MatchedUp = Readonly<{ next: number; words: number }>;
+
 /**
- * `text` after the run of words that `rank` puts furthest along, or all of it when `rank`
- * knows none of its runs.
+ * Walks `said` and `sent` forwards together. `next` is the first word of `said` after the last
+ * place they agree. Going forwards only is what keeps a phrase said again at the end from
+ * passing for the first time it was said.
  */
-function tailAfter(text: string, rank: (run: string, start: number) => number | undefined): string {
-  const list = words(text);
-  let furthest = -1;
-  let next = 0;
-  for (let start = 0; start + ANCHOR_WORDS <= list.length; start += 1) {
-    const place = rank(runAt(list, start), start);
-    if (place === undefined || place < furthest) continue;
-    furthest = place;
-    next = start + ANCHOR_WORDS;
+function matchUp(said: readonly Word[], sent: readonly Word[]): MatchedUp {
+  const size = Math.min(ANCHOR_WORDS, said.length, sent.length);
+  if (size === 0) return { next: 0, words: 0 };
+  const run = (list: readonly Word[], start: number) => list.slice(start, start + size).map((word) => word.key).join(" ");
+  const places = new Map<string, number[]>();
+  for (let start = 0; start + size <= sent.length; start += 1) {
+    const key = run(sent, start);
+    const found = places.get(key);
+    if (found === undefined) places.set(key, [start]);
+    else found.push(start);
   }
-  if (next === 0) return text;
-  return next === list.length ? "" : text.slice(list[next - 1]!.end).replace(/^[^\p{L}\p{N}]+/u, "");
+  let from = 0;
+  let next = 0;
+  let matched = 0;
+  for (let start = 0; start + size <= said.length; start += 1) {
+    const place = places.get(run(said, start))?.find((each) => each >= from);
+    if (place === undefined || place - from > LONGEST_SKIP_WORDS) continue;
+    from = place + 1;
+    next = start + size;
+    matched += 1;
+  }
+  return { next, words: matched };
 }
 
-function runAt(list: readonly Word[], start: number): string {
-  return list.slice(start, start + ANCHOR_WORDS).map((word) => word.key).join(" ");
-}
-
-function includesRun(list: readonly Word[], run: readonly Word[]): boolean {
-  return list.some((_, start) => run.every((word, offset) => list[start + offset]?.key === word.key));
+/** `text` from its word number `next` on. */
+function tailFrom(text: string, list: readonly Word[], next: number): string {
+  if (next <= 0) return text;
+  if (next >= list.length) return "";
+  return text.slice(list[next - 1]!.end).replace(/^[^\p{L}\p{N}]+/u, "");
 }

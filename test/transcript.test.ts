@@ -39,6 +39,16 @@ describe("TranscriptStore", () => {
     expect(store.ingest(0, partial(3, "me", "hello world", 200))).toMatchObject({ action: "append", delta: "world" });
   });
 
+  test("a correction keeps the right words when a speaker's timestamps stepped backwards", () => {
+    const store = new TranscriptStore();
+    store.ingest(0, begin(4));
+    store.ingest(0, partial(4, "me", "first ", 500));
+    store.ingest(0, partial(4, "me", "first second ", 300));
+    const update = store.ingest(0, partial(4, "me", "first other", 600));
+    expect(update).toMatchObject({ action: "rewrite-tail", delta: "other", preservedPrefixLength: 6 });
+    expect(update!.snapshot.commits.map(({ text }) => text)).toEqual(["first ", "other"]);
+  });
+
   test("replaces a non-extending committed prefix and requests a tail rewrite", () => {
     const store = new TranscriptStore();
     store.ingest(0, begin(4));
@@ -195,6 +205,21 @@ describe("TranscriptStore", () => {
     store.ingest(0, partial(7, "them", "second", 200));
     store.ingest(0, partial(7, "me", "first third", 300));
     expect(store.transcriptText()).toBe("me: first\nthem: second\nme:  third");
+  });
+
+  test("a snapshot is in the order things were said, and later updates never change it", () => {
+    const store = new TranscriptStore();
+    store.ingest(0, begin(1));
+    store.ingest(0, partial(1, "me", "first ", 100));
+    store.ingest(0, partial(1, "them", "third ", 300));
+    // The other lane can be a moment behind, so an earlier commit arrives after a later one.
+    const update = store.ingest(0, partial(1, "me", "first second ", 200))!;
+    expect(update.snapshot.commits.map((commit) => commit.text)).toEqual(["first ", "second ", "third "]);
+    const before = structuredClone(update.snapshot);
+    store.ingest(0, partial(1, "them", "third fourth", 400));
+    store.ingest(0, partial(1, "me", "rewritten ", 500));
+    store.ingest(0, { t: "final", session: 1, text: "me: everything else", session_elapsed_ms: 600 });
+    expect(update.snapshot).toEqual(before);
   });
 
   test("orders a stampless stream by monotonic arrival and marks commits unstamped", () => {

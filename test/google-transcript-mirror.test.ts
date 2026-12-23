@@ -4,10 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { docs_v1 } from "@googleapis/docs";
 import { resolveGoogleDocsSink } from "../src/google/capture-sink.js";
+import { GoogleApiDocsClient } from "../src/google/docs-client.js";
 import type { DocsApiResult, DocsTab, GetDocumentValue, GoogleDocsApi } from "../src/google/docs-client.js";
 import type { GoogleCredentials } from "../src/google/file-token-provider.js";
 import { resolveGoogleTranscriptMirror, transcriptSections } from "../src/google/transcript-mirror.js";
 import { SidecarWriter } from "../src/note/sidecar.js";
+import { FakeDocs } from "./fixtures/fake-docs.js";
 
 const VALID: GoogleCredentials = {
   type: "authorized_user",
@@ -166,6 +168,79 @@ describe("resolveGoogleTranscriptMirror", () => {
     docs.api.addDocumentTab = async () => ({ ok: false, error: { httpStatus: 403, message: "forbidden" } });
     const result = await resolveGoogleTranscriptMirror(note, {}, { credentialsPath, capturesDirectory, api: docs.api, documentId: "meeting-doc" });
     expect(result).toEqual({ ok: false, message: "Could not create the transcript tab: forbidden" });
+  });
+});
+
+describe("a push onto the tab the last push left", () => {
+  const line = (minute: number, said: string) => `**[COMMIT +${String(minute).padStart(2, "0")}:00.000] Ana:** ${said}`;
+  const transcript = (...lines: string[]) => `# Shorthand Transcript\n\n## Connection 1 · Session 7\n${lines.join("\n")}`;
+
+  async function pushing(contents: readonly string[], between?: (fake: FakeDocs, pushed: number) => void): Promise<FakeDocs> {
+    const { credentialsPath, capturesDirectory, note } = await setup();
+    const fake = new FakeDocs("minted-1", "meeting-doc");
+    const client = new GoogleApiDocsClient({ getAccessToken: async () => ({ ok: true, token: "t" }) }, fake.resource() as never);
+    const api: GoogleDocsApi = {
+      getDocument: (...args) => client.getDocument(...args),
+      batchUpdate: (...args) => client.batchUpdate(...args),
+      addDocumentTab: async () => ({ ok: true, value: { tabId: "minted-1" } }),
+    };
+    const errors: string[] = [];
+    const result = await resolveGoogleTranscriptMirror(note, {}, {
+      credentialsPath, capturesDirectory, api, documentId: "meeting-doc", intervalMs: 1, onError: (message) => errors.push(message),
+    });
+    if (!result.ok) throw new Error(result.message);
+    for (const [index, content] of contents.entries()) {
+      const batches = fake.batches.length;
+      result.mirror.offer(content);
+      while (fake.batches.length === batches) await Bun.sleep(1);
+      between?.(fake, index + 1);
+    }
+    await result.mirror.close();
+    expect(errors).toEqual([]);
+    return fake;
+  }
+
+  const sent = (fake: FakeDocs, batch: number) => insertedText(fake.batches[batch]!);
+  const long = Array.from({ length: 40 }, (_, minute) => line(minute, `Point ${minute}, with an emoji 🎧.`));
+
+  test("sends only what was added, and leaves the tab as a whole write would", async () => {
+    const grown = [
+      transcript(...long),
+      transcript(...long, line(41, "One more")),
+      transcript(...long, line(41, "One more thing."), line(42, "Bye.")),
+      `${transcript(...long, line(41, "One more thing."), line(42, "Bye."))}\n\n## Connection 1 · Session 8\n${line(1, "Hello again.")}`,
+    ];
+    const fake = await pushing(grown);
+    expect(fake.document().tabs).toEqual((await pushing([grown.at(-1)!])).document().tabs);
+    expect(sent(fake, 1)).not.toContain("Point 38");
+    expect(sent(fake, 2)).toStartWith("[COMMIT +41:00.000] Ana: One more thing.");
+    expect(sent(fake, 3)).not.toContain("One more thing.");
+    // Each push used to carry a request per line of the whole meeting.
+    expect(fake.batches[3]!.length).toBeLessThan(fake.batches[0]!.length / 4);
+  });
+
+  test("a correction to something said earlier is rewritten from that line on", async () => {
+    const corrected = transcript(...long.slice(0, 20), line(20, "Point twenty, corrected."), ...long.slice(21));
+    const fake = await pushing([transcript(...long), corrected]);
+    expect(fake.document().tabs).toEqual((await pushing([corrected])).document().tabs);
+    expect(sent(fake, 1)).not.toContain("Point 19");
+  });
+
+  test("a transcript that got shorter leaves nothing behind", async () => {
+    const shorter = transcript(...long.slice(0, 10));
+    const fake = await pushing([transcript(...long), shorter]);
+    expect(fake.document().tabs).toEqual((await pushing([shorter])).document().tabs);
+  });
+
+  test("is written whole when someone typed in the tab", async () => {
+    const next = transcript(...long, line(41, "One more."));
+    const fake = await pushing([transcript(...long), next], (docs, pushed) => {
+      if (pushed !== 1) return;
+      const first = docs.body[0]!;
+      if (first.kind === "p") first.units.unshift({ ch: "x", style: {} });
+    });
+    expect(fake.document().tabs).toEqual((await pushing([next])).document().tabs);
+    expect(sent(fake, 1)).toContain("Point 0,");
   });
 });
 

@@ -348,7 +348,7 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
       onError: (message) => console.error(message),
     });
     if (!resolvedMirror.ok) {
-      enhancer?.stop();
+      await enhancer?.dispose();
       closeApp?.();
       await closeNoteCraft();
       console.error(resolvedMirror.message);
@@ -367,7 +367,7 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
       onError: (message) => console.error(message),
     });
     if (!resolvedMirror.ok) {
-      enhancer?.stop();
+      await enhancer?.dispose();
       closeApp?.();
       await transcriptMirror?.close();
       await closeNoteCraft();
@@ -396,6 +396,13 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
   // which means the recording this capture was started for already ended.
   const exitAfterSession = args.includes("--exit-after-session");
   let sessionSeen = false;
+  // Which recording this capture belongs to. Session numbers restart at 1 when the app
+  // does, so the number alone cannot tell a replayed `begin` from the next meeting's; the
+  // replay keeps the timestamp it was first produced with, which can.
+  let ownSession: string | undefined;
+  let foreignSession = false;
+  // The recording this capture was started for was already over when it attached.
+  let missedRecording = false;
   let exitAfterSessionRequested = false;
   const requestExitAfterSession = () => {
     if (exitAfterSessionRequested) return;
@@ -404,14 +411,31 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
     client.stopAfterDrain();
   };
 
+  // Live passes wait for `begin()`: both write the same target. The transcript does not.
+  let notesReady = false;
   client.on("event", ({ generation, record }) => {
+    if (exitAfterSession && record.t === "begin") {
+      const identity = `${record.session}@${record.emitted_at ?? ""}`;
+      ownSession ??= identity;
+      if (identity !== ownSession && !foreignSession) {
+        // Reconnected (the app restarted, say) after this capture's recording ended and
+        // another one began. Its words belong in that meeting's notes, never in these.
+        foreignSession = true;
+        console.error("A different recording has started; --exit-after-session is stopping.");
+        exitAfterSessionRequested = true;
+        shutdownRequested = true;
+        // Not a drain: a drain waits for the open session to end, and that one isn't ours.
+        queueMicrotask(() => client.forceStop());
+      }
+    }
+    if (foreignSession) return;
     const update = transcript.ingest(generation, record);
     if (update !== null) sidecar.apply(update);
     if (enhancer !== undefined && update !== null) {
       const delta = enhancementDelta(update);
       if (delta.length > 0) {
         enhancer.appendTranscript(delta);
-        enhancer.requestTick();
+        if (notesReady) enhancer.requestTick();
       }
     }
     if (record.t === "partial") {
@@ -450,8 +474,13 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
         // Deferred a turn so the client records the terminal event (and drops the session
         // from its active set) before it is asked to drain.
         queueMicrotask(requestExitAfterSession);
-      } else if (record.t === "capture_state" && record.session === undefined && !sessionSeen) {
-        console.error("No recording is in progress; --exit-after-session is stopping.");
+      } else if (record.t === "capture_state" && record.session === undefined) {
+        // `capture_state` only ever follows `hello`, so on a reconnect this means the
+        // recording ended while the stream was down. Its terminal event is not coming.
+        console.error(sessionSeen
+          ? "The recording ended while the stream was disconnected; --exit-after-session is stopping."
+          : "No recording is in progress; --exit-after-session is stopping.");
+        if (!sessionSeen) missedRecording = true;
         queueMicrotask(requestExitAfterSession);
       }
     }
@@ -488,9 +517,10 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
     console.error(`Stream reconnect limit reached after ${attempts} attempts.`);
     exitCode = 1;
   });
+  // Not an exit code by itself: every flush writes the whole transcript, so the next one
+  // repairs it. `sidecar.close()` below is what decides whether the file ended up complete.
   sidecar.on("writeError", ({ error }) => {
     console.error(`Sidecar write failed for ${sidecarPath}: ${error.message}`);
-    exitCode = 1;
   });
 
   const settled = new Promise<ExitDiagnosis>((resolveSettled) => client.once("settled", resolveSettled));
@@ -540,17 +570,26 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
       console.error(`Could not update the notes' status line: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
-  try {
-    if (notesSink?.begin !== undefined) {
-      try {
+  const beginNotes = async () => {
+    try {
+      if (notesSink?.begin !== undefined) {
         await notesSink.begin();
         notesBegun = true;
-      } catch (error) {
-        console.error(`Could not add the notes' status line: ${error instanceof Error ? error.message : String(error)}`);
       }
+    } catch (error) {
+      console.error(`Could not add the notes' status line: ${error instanceof Error ? error.message : String(error)}`);
     }
+    notesReady = true;
+    if (enhancer !== undefined && enhancer.state.pendingCharacters > 0) enhancer.requestTick();
+  };
+  let sidecarComplete = true;
+  try {
+    let begun: Promise<void> | undefined;
     try {
+      // Together, not in turn: the status line is one or more requests to a remote
+      // document, and nothing said while they are in flight is replayed to a late follower.
       client.start();
+      begun = beginNotes();
       await Promise.race([settled, shutdownTimeout]);
     } finally {
       process.off("SIGINT", gracefulInterrupt);
@@ -560,11 +599,22 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
       enhancer?.stopLiveTicks();
       try {
         await sidecar.close();
-      } finally {
-        await Promise.all(mirrors.map((mirror) => mirror.close()));
+      } catch {
+        // Already reported by `writeError`. The notes come from the transcript in memory,
+        // so losing the file must not also cost the meeting its closing pass.
+        sidecarComplete = false;
       }
+      await Promise.all(mirrors.map((mirror) => mirror.close()));
     }
-    if (enhancer !== undefined) {
+    if (!sidecarComplete) exitCode = 1;
+    if (!forcedStop) await begun;
+    if (missedRecording) {
+      // Exit 0 would tell the host that notes were saved for a recording that has none, and
+      // a closing pass has nothing to say. The last stderr line is the reason a host shows.
+      exitCode = 1;
+      await finishNotes(notesSink, "stopped");
+      console.error("The recording ended before note-taking could start, so it has no notes.");
+    } else if (enhancer !== undefined) {
       // An in-flight pass is otherwise bounded only by its own per-pass timeoutMs — up to
       // DEFAULT_CONFIG.enhancement.timeoutMs (four minutes for a live capture) — because
       // that is the deadline the runner's state machine enforces regardless of why capture
@@ -579,13 +629,21 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
       // the follow-stream child's `shutdownTimeoutMs`) keeps a *forced* shutdown bounded end
       // to end; `enhancer.stop()` on a timeout aborts the pass the same way the outer
       // `finally` already does on every other exit path.
-      let idleInTime = true;
+      //
+      // The grace covers the closing pass too, not only one already in flight: a pass
+      // started after the stop would otherwise get the full `timeoutMs`, up to three times.
+      const closingEnhancer = enhancer;
+      const close = async () => {
+        await closingEnhancer.waitForIdle();
+        return await runFinalEnhancementWithRetries(closingEnhancer);
+      };
+      let finalEnhancement: PassOutcome | undefined;
       if (forcedStop) {
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
-        idleInTime = await Promise.race([
-          enhancer.waitForIdle().then(() => true),
-          new Promise<boolean>((resolveTimeout) => {
-            graceTimer = setTimeout(() => resolveTimeout(false), DEFAULT_CONFIG.enhancement.shutdownGraceMs);
+        finalEnhancement = await Promise.race([
+          close(),
+          new Promise<undefined>((resolveTimeout) => {
+            graceTimer = setTimeout(() => resolveTimeout(undefined), DEFAULT_CONFIG.enhancement.shutdownGraceMs);
           }),
         ]).finally(() => {
           // Whichever side lost the race leaves something pending: a timer still waiting to
@@ -594,32 +652,35 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
           // decision instead of leaving it to the next event-loop turn.
           if (graceTimer !== undefined) clearTimeout(graceTimer);
         });
-        if (!idleInTime) enhancer.stop();
+        if (finalEnhancement === undefined) enhancer.stop();
       } else {
-        await enhancer.waitForIdle();
+        finalEnhancement = await close();
       }
-      if (idleInTime) {
-        const finalEnhancement = await runFinalEnhancementWithRetries(enhancer);
+      if (finalEnhancement !== undefined) {
         const finished = finalEnhancement.status === "completed" || finalEnhancement.status === "not-ready";
         if (!finished) exitCode = 1;
         await finishNotes(notesSink, finished && !forcedStop ? "complete" : "stopped");
       } else {
         await finishNotes(notesSink, "stopped");
-        console.error(`Enhancement pass still in flight after ${DEFAULT_CONFIG.enhancement.shutdownGraceMs}ms; stopping without a final pass.`);
+        console.error(`Enhancement still running after ${DEFAULT_CONFIG.enhancement.shutdownGraceMs}ms; stopping without a final pass.`);
         // Mirrors the drainTimeout handler above: a shutdown that had to force a still-running
         // operation to stop is reported as a non-zero exit rather than swallowed.
         exitCode = 1;
       }
     }
     console.log(`${linkedSidecarFile === undefined && noteLinked ? "Meeting note linked" : "Meeting note left unchanged"}: ${note}`);
-    console.log(`Sidecar written: ${sidecarPath}`);
+    if (sidecarComplete) console.log(`Sidecar written: ${sidecarPath}`);
     return exitCode;
   } finally {
     // A capture that threw before its final pass still says so at the top of the notes.
     await finishNotes(notesSink, "stopped");
-    // XState's clock uses referenced timers. Stopping the actor is the teardown guarantee
-    // even when sidecar close or the final pass throws before normal CLI completion.
-    enhancer?.stop();
+    // `dispose()`, not `stop()`: it is what ends the agent's own process (an ACP agent keeps
+    // this one's event loop alive for as long as it runs) and deletes the agent's local
+    // session, which holds meeting text (docs/AGENT-SESSION-PRIVACY.md). It stops the actor
+    // too, so XState's referenced timers are released even when a teardown step threw.
+    await enhancer?.dispose().catch((error: unknown) => {
+      console.error(`Could not clean up the note-taking session: ${error instanceof Error ? error.message : String(error)}`);
+    });
     // Same reason, one layer out: the request socket keeps the event loop alive, so a
     // capture that threw would otherwise hang instead of exiting.
     closeApp?.();

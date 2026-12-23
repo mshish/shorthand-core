@@ -738,7 +738,19 @@ describe("CodexAgentClient failure mapping", () => {
     await expect(client.query(baseRequest())).rejects.toThrow(/sandbox denied the write/);
   });
 
-  test("a bare error event maps to AgentQueryError too", async () => {
+  // Codex reports each retry of a dropped connection as an `error` event and then goes on.
+  test("a reconnect notice does not fail a turn that goes on to answer", async () => {
+    events = () => (async function* () {
+      yield { type: "thread.started", thread_id: "thread-x" };
+      yield { type: "error", message: "Reconnecting... 2/5 (stream disconnected)" };
+      yield agentMessageEvent({ sections: [{ heading: "H", markdown: "m" }] });
+      yield { type: "turn.completed", usage: ZERO_USAGE };
+    })();
+    const client = newClient();
+    expect((await client.query(baseRequest())).structuredOutput).toEqual({ sections: [{ heading: "H", markdown: "m" }] });
+  });
+
+  test("an error event the turn never recovers from maps to AgentQueryError", async () => {
     events = () => (async function* () {
       yield { type: "thread.started", thread_id: "thread-x" };
       yield { type: "error", message: "connection reset" };

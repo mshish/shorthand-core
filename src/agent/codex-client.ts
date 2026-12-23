@@ -150,6 +150,7 @@ export class CodexAgentClient implements AgentClient {
     let structuredOutput: unknown;
     let diagnostics: string[] = [];
     let sawAgentMessage = false;
+    let lastError: string | undefined;
     for await (const rawEvent of events) {
       const event = rawEvent as CodexEvent;
       // The session id is stable for the life of the stream: capture it off the first
@@ -179,10 +180,13 @@ export class CodexAgentClient implements AgentClient {
           }
         }
       }
-      if (event.type === "turn.failed" || event.type === "error") {
-        throw new AgentQueryError(turnFailureMessage(event));
-      }
+      // Not fatal by itself: Codex reports each retry of a dropped connection as an `error`
+      // ("Reconnecting... 2/5") and then carries on. A turn it gives up on ends in
+      // `turn.failed`, or in a stream with no answer, which is reported with this below.
+      if (event.type === "error") lastError = turnFailureMessage(event);
+      if (event.type === "turn.failed") throw new AgentQueryError(turnFailureMessage(event));
     }
+    if (!sawAgentMessage && lastError !== undefined) throw new AgentQueryError(lastError);
     if (sessionId === undefined) throw new Error("Codex SDK returned no thread id.");
     if (!sawAgentMessage) throw new AgentQueryError("Codex SDK stream ended without an agent message.");
     return { structuredOutput, sessionId, ...(diagnostics.length > 0 ? { diagnostics } : {}) };

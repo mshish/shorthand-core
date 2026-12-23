@@ -168,6 +168,9 @@ function runAppServerHandshake(child: ChildProcess, stderrCapture: StderrCapture
     }
     const stdout = child.stdout;
     const stdin = child.stdin;
+    // A process that exits before reading its input fails the write with EPIPE, which ends
+    // this one if nothing listens. Its exit is what gets reported.
+    stdin.on("error", () => {});
 
     let settled = false;
     const fail = (error: unknown): void => {

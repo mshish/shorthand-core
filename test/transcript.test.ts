@@ -197,6 +197,21 @@ describe("TranscriptStore", () => {
     expect(store.transcriptText()).toBe("me: first\nthem: second\nme:  third");
   });
 
+  test("a snapshot is in the order things were said, and later updates never change it", () => {
+    const store = new TranscriptStore();
+    store.ingest(0, begin(1));
+    store.ingest(0, partial(1, "me", "first ", 100));
+    store.ingest(0, partial(1, "them", "third ", 300));
+    // The other lane can be a moment behind, so an earlier commit arrives after a later one.
+    const update = store.ingest(0, partial(1, "me", "first second ", 200))!;
+    expect(update.snapshot.commits.map((commit) => commit.text)).toEqual(["first ", "second ", "third "]);
+    const before = structuredClone(update.snapshot);
+    store.ingest(0, partial(1, "them", "third fourth", 400));
+    store.ingest(0, partial(1, "me", "rewritten ", 500));
+    store.ingest(0, { t: "final", session: 1, text: "me: everything else", session_elapsed_ms: 600 });
+    expect(update.snapshot).toEqual(before);
+  });
+
   test("orders a stampless stream by monotonic arrival and marks commits unstamped", () => {
     const store = new TranscriptStore();
     store.ingest(0, { t: "begin", session: 11, streaming: true, unstamped: true });

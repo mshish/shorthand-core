@@ -4,13 +4,13 @@ export type Speaker = "me" | "them";
 export type SessionStatus = "active" | "terminal" | "incomplete";
 export type TerminalReason = "final" | "no_speech" | "cancel" | "error";
 
-export type TranscriptCommit = {
+export type TranscriptCommit = Readonly<{
   speaker: Speaker;
   text: string;
   commitMs: number;
   unstamped: boolean;
   sequence: number;
-};
+}>;
 
 export type SpeakerTranscript = {
   speaker: Speaker;
@@ -113,7 +113,7 @@ export class TranscriptStore {
 
       if (!extendsPrefix) this.#preserveSpeakerPrefix(state, event.speaker, preservedPrefixLength);
       if (delta.length > 0) {
-        state.commits.push({
+        insertCommit(state.commits, {
           speaker: event.speaker,
           text: delta,
           commitMs,
@@ -222,13 +222,16 @@ export class TranscriptStore {
     state.commits = next;
   }
 
+  // Taken on every update, thousands of times in a long meeting, so it costs one array copy:
+  // `state.commits` is already in order, and a commit is replaced when it changes, never
+  // edited, so a snapshot can share them.
   #snapshot(state: MutableSession): SessionSnapshot {
-    const commits = [...state.commits]
-      .sort((left, right) => left.commitMs - right.commitMs || left.sequence - right.sequence)
-      .map((commit) => ({ ...commit }));
+    const commits = [...state.commits];
     const speakers = [...state.speakerText.entries()]
       .map(([speaker, text]) => {
-        const latest = commits.filter((commit) => commit.speaker === speaker).at(-1);
+        let index = commits.length - 1;
+        while (index >= 0 && commits[index]!.speaker !== speaker) index -= 1;
+        const latest = commits[index];
         return {
           speaker,
           text,
@@ -247,6 +250,16 @@ export class TranscriptStore {
       ...(state.final === undefined ? {} : { final: { ...state.final } }),
     };
   }
+}
+
+/**
+ * Keeps commits in the order they were said, then in the order they arrived. Almost always an
+ * append; the two speakers' streams can be a moment out of step with each other.
+ */
+function insertCommit(commits: TranscriptCommit[], commit: TranscriptCommit): void {
+  let index = commits.length;
+  while (index > 0 && commits[index - 1]!.commitMs > commit.commitMs) index -= 1;
+  commits.splice(index, 0, commit);
 }
 
 export function enhancementDelta(update: TranscriptUpdate): string {

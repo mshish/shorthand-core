@@ -11,6 +11,14 @@ const HEADER = `${SIDECAR_SENTINEL}
 > Timestamps below are **COMMIT time**—when text became committed—not speech time.
 `;
 const MAX_GAP_WARNINGS = 20;
+/**
+ * Every flush rewrites the whole file and syncs it to disk, so a fixed interval costs more the
+ * longer the meeting: 250 ms at 900 KB is about 3.5 MB/s, for hours. The interval grows by
+ * itself once per this many characters, which keeps the rate about level, up to a limit on
+ * how much of the latest speech the file may be missing.
+ */
+const CHARACTERS_PER_FLUSH_INTERVAL = 64 * 1_024;
+const MAX_FLUSH_INTERVAL_MS = 5_000;
 
 type SidecarFileSystem = {
   mkdir: typeof mkdir;
@@ -143,6 +151,8 @@ export class SidecarWriter extends EventEmitter<SidecarWriterEvents> {
   #persisted = "";
   #base = HEADER.trimEnd();
   #writeChain: Promise<void> = Promise.resolve();
+  #writesPending = 0;
+  #changedDuringWrite = false;
   #targetEstablished = false;
   #gapId = 0;
   readonly #onCommit: ((content: string) => void) | undefined;
@@ -192,12 +202,16 @@ export class SidecarWriter extends EventEmitter<SidecarWriterEvents> {
       () => this.#flushOnce(),
     );
     this.#writeChain = attempt.catch(() => {});
+    this.#writesPending += 1;
     try {
       await attempt;
     } catch (error) {
       const writeError = error instanceof Error ? error : new Error(String(error));
       this.emit("writeError", { error: writeError, path: this.path });
       throw writeError;
+    } finally {
+      this.#writesPending -= 1;
+      if (this.#writesPending === 0 && this.#changedDuringWrite) this.#schedule();
     }
   }
 
@@ -221,13 +235,23 @@ export class SidecarWriter extends EventEmitter<SidecarWriterEvents> {
 
   #schedule(): void {
     if (this.#timer !== null) return;
+    // One write at a time. On a disk slower than the interval, a write queued per interval
+    // would leave a backlog of full rewrites for `close()` to wait through.
+    if (this.#writesPending > 0) {
+      this.#changedDuringWrite = true;
+      return;
+    }
+    const intervals = Math.max(1, Math.ceil(this.#persisted.length / CHARACTERS_PER_FLUSH_INTERVAL));
+    const longest = Math.max(this.#flushIntervalMs, MAX_FLUSH_INTERVAL_MS);
     this.#timer = setTimeout(() => {
       this.#timer = null;
       void this.flush().catch(() => {});
-    }, this.#flushIntervalMs);
+    }, Math.min(longest, this.#flushIntervalMs * intervals));
   }
 
   async #flushOnce(): Promise<void> {
+    // What this write renders covers every change made so far.
+    this.#changedDuringWrite = false;
     const committed = await this.#store.process((current) => {
       const state = this.#candidateState(current);
       const content = this.#renderWithBase(state.base);

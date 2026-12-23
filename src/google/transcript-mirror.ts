@@ -1,14 +1,16 @@
 import { transcriptSections } from "../note/transcript-sections.js";
 import { resolveCaptureTarget, writeCaptureState, type ResolveGoogleSinkOptions } from "./capture-sink.js";
 import type { DocsApiError, GoogleDocsApi } from "./docs-client.js";
-import { renderSections } from "./renderer.js";
+import { renderSections, type RenderedSections } from "./renderer.js";
+import { buildWriteRequests } from "./requests.js";
 import { findTab, writeTab } from "./tab-writer.js";
 
 /**
  * Mirrors a capture's transcript sidecar into its own Google Docs tab, for hosts that
  * keep a transcript alongside the notes (the Shorthand app's Meeting mode "save
  * transcripts" setting). The sidecar file stays the source of truth; the tab is a
- * read-only copy, rewritten whole on each push.
+ * read-only copy. Each push rewrites it from the first paragraph that changed, or whole
+ * when the tab is not as the last push left it.
  *
  * Where the tab goes follows the notes: with a shared document (a tab per meeting) it is
  * a child tab named "Transcript" under that meeting's tab, and with a meeting's own
@@ -86,6 +88,8 @@ export class GoogleTranscriptMirror {
   readonly #options: MirrorOptions;
   #latest: string | undefined;
   #pushed: string | undefined;
+  /** What the last push left in the tab. */
+  #inTab: RenderedSections | undefined;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #chain: Promise<void> = Promise.resolve();
   #closed = false;
@@ -131,8 +135,28 @@ export class GoogleTranscriptMirror {
     }
     // No revision: this tab is Shorthand's alone and is rewritten whole, so a
     // concurrent edit elsewhere in the doc (the notes tab, say) is no conflict.
-    const written = await writeTab({ api, documentId, tabId, bodyEndIndex: tab.bodyEndIndex, rendered: renderSections(transcriptSections(content)) });
-    if (!written.ok) return this.#fail(written.error);
+    const rendered = renderSections(transcriptSections(content));
+    // The body is the pushed text between Docs' index 1 and the tab's own last newline. Any
+    // other length means someone typed in the tab, and offsets into it can't be trusted.
+    const from = this.#inTab !== undefined && tab.bodyEndIndex === this.#inTab.text.length + 2
+      ? firstChangedParagraph(this.#inTab, rendered)
+      : 0;
+    this.#inTab = undefined;
+    if (from === 0) {
+      const written = await writeTab({ api, documentId, tabId, bodyEndIndex: tab.bodyEndIndex, rendered });
+      if (!written.ok) return this.#fail(written.error);
+    } else {
+      const requests = buildWriteRequests({
+        tabId,
+        bodyEndIndex: tab.bodyEndIndex,
+        startIndex: 1 + from,
+        text: rendered.text.slice(from),
+        spans: rendered.spans.filter((span) => span.start >= from).map((span) => ({ ...span, start: span.start - from, end: span.end - from })),
+      });
+      const written = requests.length === 0 ? undefined : await api.batchUpdate(documentId, requests);
+      if (written?.ok === false) return this.#fail(written.error);
+    }
+    this.#inTab = rendered;
     this.#pushed = content;
   }
 
@@ -147,4 +171,23 @@ export class GoogleTranscriptMirror {
       }, error.retryAfterMs ?? this.#options.intervalMs);
     }
   }
+}
+
+/**
+ * The offset of the first paragraph that differs, or 0 when the whole tab has to be written.
+ * A transcript grows at its end, so rewriting all of it on every push makes a meeting's
+ * traffic grow with the square of its length. Lists, dates and tables take up a different
+ * number of indexes in the doc than in the text, so a transcript with any is written whole.
+ */
+function firstChangedParagraph(before: RenderedSections, after: RenderedSections): number {
+  for (const { spans, dates, tables } of [before, after]) {
+    if (dates.length > 0 || tables.length > 0 || spans.some((span) => span.style.kind === "list")) return 0;
+  }
+  const limit = Math.min(before.text.length, after.text.length);
+  let same = 0;
+  while (same < limit && before.text.charCodeAt(same) === after.text.charCodeAt(same)) same += 1;
+  const from = same === 0 ? 0 : after.text.lastIndexOf("\n", same - 1) + 1;
+  const stylesUpTo = ({ spans }: RenderedSections) => JSON.stringify(spans.filter((span) => span.start < from));
+  if (stylesUpTo(before) !== stylesUpTo(after)) return 0;
+  return after.spans.some((span) => span.start < from && span.end > from) ? 0 : from;
 }

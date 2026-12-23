@@ -6,6 +6,8 @@ import { CALLOUT_FILLS, type DateMark, type ListPreset, type RenderedContent, ty
 export type BuildWriteRequestsOptions = Readonly<{
   tabId: string;
   bodyEndIndex: number;
+  /** Where the rewrite begins; everything before it is left alone. The start of a paragraph; default 1, the whole tab. */
+  startIndex?: number;
   text: string;
   spans: readonly StyleSpan[];
   dates?: readonly DateMark[];
@@ -54,19 +56,20 @@ const BULLET_PRESET: Record<ListPreset, string> = {
  */
 export function buildWriteRequests(options: BuildWriteRequestsOptions): docs_v1.Schema$Request[] {
   const { tabId, bodyEndIndex, text, spans } = options;
+  const startIndex = options.startIndex ?? 1;
   const requests: docs_v1.Schema$Request[] = [];
 
-  if (bodyEndIndex - 1 > 1) {
+  if (bodyEndIndex - 1 > startIndex) {
     requests.push({
-      deleteContentRange: { range: { tabId, startIndex: 1, endIndex: bodyEndIndex - 1 } },
+      deleteContentRange: { range: { tabId, startIndex, endIndex: bodyEndIndex - 1 } },
     });
   }
   if (text.length > 0) {
-    requests.push({ insertText: { location: { tabId, index: 1 }, text } });
+    requests.push({ insertText: { location: { tabId, index: startIndex }, text } });
     // Inserted paragraphs take the style of the paragraph they land in: the tab's last
     // paragraph, which survives every delete. Reset them first, so a last list item or a
     // muted line can never spread its bullet, heading or grey to the rest of the notes.
-    const range = { tabId, startIndex: 1, endIndex: 1 + text.length };
+    const range = { tabId, startIndex, endIndex: startIndex + text.length };
     requests.push(
       { deleteParagraphBullets: { range } },
       { updateParagraphStyle: { range, paragraphStyle: { namedStyleType: "NORMAL_TEXT" }, fields: "namedStyleType" } },
@@ -74,7 +77,7 @@ export function buildWriteRequests(options: BuildWriteRequestsOptions): docs_v1.
     );
   }
   const content = { text, spans, dates: options.dates ?? [] };
-  requests.push(...contentRequests(tabId, 1, content, options.tables ?? []));
+  requests.push(...contentRequests(tabId, startIndex, content, options.tables ?? []));
 
   for (const request of requests) assertHasTabId(request);
   return requests;

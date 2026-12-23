@@ -223,7 +223,7 @@ export function detectLineEnding(content: string): "\r\n" | "\n" {
 }
 
 export function transcriptWikilink(content: string): string | undefined {
-  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content)?.[1];
+  const frontmatter = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content)?.[1];
   if (frontmatter === undefined) return undefined;
   return /^shorthand-transcript:\s*["']?\[\[([^\]|]+)(?:\|[^\]]+)?\]\]["']?\s*$/m.exec(frontmatter)?.[1];
 }

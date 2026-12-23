@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { access, lstat, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
   detectLineEnding,
@@ -16,6 +16,9 @@ import {
 import { hashBlock } from "./markdown-revision.js";
 import { isRenameContention, RENAME_RETRY_DELAYS_MS } from "./rename-contention.js";
 import type { SinkError } from "./sink.js";
+
+const BYTE_ORDER_MARK = "\uFEFF";
+const ABANDONED_LOCK_MS = 30_000;
 
 type WriterFileSystem = {
   access: typeof access;
@@ -106,7 +109,7 @@ export async function readCurrentBlock(path: string, options: BlockWriterOptions
 }
 
 export async function writeSections(
-  path: string,
+  notePath: string,
   sections: readonly Section[],
   expectedBlockHash: string,
   options: BlockWriterOptions & BlockWriterInternalOptions = {},
@@ -122,6 +125,7 @@ export async function writeSections(
   if (validation.status === "error") return { status: "error", error: codecError(validation.error) };
 
   const fileSystem = { ...DEFAULT_FILE_SYSTEM, ...options.fileSystem };
+  const path = await followLink(notePath);
   const writable = await checkWritable(path, fileSystem);
   if (writable !== undefined) return { status: "error", error: writable };
   const maximumAttempts = options.maxOutsideEditRetries ?? 8;
@@ -169,11 +173,12 @@ export async function writeSections(
 }
 
 export async function linkTranscriptFrontmatter(
-  path: string,
+  notePath: string,
   transcriptWikilink: string,
   options: BlockWriterOptions = {},
 ): Promise<LinkTranscriptResult> {
   const fileSystem = { ...DEFAULT_FILE_SYSTEM, ...options.fileSystem };
+  const path = await followLink(notePath);
   const writable = await checkWritable(path, fileSystem);
   if (writable !== undefined) return { status: "error", error: writable };
   const maximumAttempts = options.maxOutsideEditRetries ?? 8;
@@ -212,11 +217,12 @@ export async function linkTranscriptFrontmatter(
 
 /** Add the marker scaffold to an existing note through the core atomic writer. */
 export async function ensureNoteScaffold(
-  path: string,
+  notePath: string,
   sections: readonly Section[],
   options: BlockWriterOptions = {},
 ): Promise<EnsureScaffoldResult> {
   const fileSystem = { ...DEFAULT_FILE_SYSTEM, ...options.fileSystem };
+  const path = await followLink(notePath);
   const writable = await checkWritable(path, fileSystem);
   if (writable !== undefined) return { status: "error", error: writable };
   const maximumAttempts = options.maxOutsideEditRetries ?? 8;
@@ -258,11 +264,15 @@ export async function ensureNoteScaffold(
 function spliceTranscriptFrontmatter(content: string, wikilink: string): string {
   const lineEnding = detectLineEnding(content);
   const value = `shorthand-transcript: "[[${wikilink.replaceAll("\\", "/").replace(/\.md$/i, "").replaceAll('"', '\\"')}]]"`;
-  const opening = /^---(?:\r\n|\n)/.exec(content);
-  if (opening === null) return `---${lineEnding}${value}${lineEnding}---${lineEnding}${content}`;
+  // Windows editors can start a file with a byte order mark. Properties only count on the
+  // first line, so the mark stays ahead of them.
+  const mark = content.startsWith(BYTE_ORDER_MARK) ? BYTE_ORDER_MARK : "";
+  const added = `${mark}---${lineEnding}${value}${lineEnding}---${lineEnding}${content.slice(mark.length)}`;
+  const opening = /^\uFEFF?---(?:\r\n|\n)/.exec(content);
+  if (opening === null) return added;
   const frontmatterStart = opening[0].length;
   const closing = /^---[ \t]*\r?$/m.exec(content.slice(frontmatterStart));
-  if (closing === null) return `---${lineEnding}${value}${lineEnding}---${lineEnding}${content}`;
+  if (closing === null) return added;
   const closingOffset = frontmatterStart + closing.index;
   const key = /^shorthand-transcript:[^\r\n]*$/m.exec(content.slice(frontmatterStart, closingOffset));
   if (key !== null) {
@@ -270,6 +280,16 @@ function spliceTranscriptFrontmatter(content: string, wikilink: string): string 
     return content.slice(0, keyOffset) + value + content.slice(keyOffset + key[0].length);
   }
   return content.slice(0, closingOffset) + `${value}${lineEnding}` + content.slice(closingOffset);
+}
+
+/** A note that is a link is written where it points: renaming over the link would replace it with a copy. */
+async function followLink(path: string): Promise<string> {
+  try {
+    return (await lstat(path)).isSymbolicLink() ? await realpath(path) : path;
+  } catch {
+    // Missing or unreadable: the checks that follow say so, naming the path the caller gave.
+    return path;
+  }
 }
 
 async function checkWritable(path: string, fileSystem: WriterFileSystem): Promise<NoteFileError | undefined> {
@@ -288,13 +308,52 @@ async function acquireLock(
   fileSystem: WriterFileSystem,
 ): Promise<{ ok: true; path: string } | { ok: false; error: "busy" | NoteFileError }> {
   const lockPath = join(dirname(path), `.${basename(path)}.shorthand-notes.lock`);
+  // Twice: once more after clearing a lock whose writer is gone.
+  for (const mayClear of [true, false]) {
+    try {
+      const handle = await fileSystem.open(lockPath, "wx");
+      await handle.close();
+      return { ok: true, path: lockPath };
+    } catch (error) {
+      if (errno(error) !== "EEXIST") return { ok: false, error: fileError(path, "write-failed", error) };
+      if (!mayClear || !(await clearAbandoned(lockPath, fileSystem))) return { ok: false, error: "busy" };
+    }
+  }
+  return { ok: false, error: "busy" };
+}
+
+/**
+ * A write holds the lock for a second or two at most, so an old one was left by a process that
+ * was killed mid-write, and nothing else would ever remove it.
+ *
+ * Clearing has a lock of its own. Two writers can both find the note's lock old, and without
+ * it the second would remove the one the first had just taken. With it, whoever clears looks
+ * again first, and an old lock found then cannot change hands before it is removed.
+ */
+async function clearAbandoned(lockPath: string, fileSystem: WriterFileSystem): Promise<boolean> {
+  if (!(await isAbandoned(lockPath, fileSystem))) return false;
+  const clearing = `${lockPath}.clearing`;
   try {
-    const handle = await fileSystem.open(lockPath, "wx");
-    await handle.close();
-    return { ok: true, path: lockPath };
-  } catch (error) {
-    if (errno(error) === "EEXIST") return { ok: false, error: "busy" };
-    return { ok: false, error: fileError(path, "write-failed", error) };
+    await (await fileSystem.open(clearing, "wx")).close();
+  } catch {
+    // Someone else is clearing it, or was killed while they did.
+    if (await isAbandoned(clearing, fileSystem)) await releaseLock(clearing, fileSystem);
+    return false;
+  }
+  try {
+    if (!(await isAbandoned(lockPath, fileSystem))) return false;
+    await releaseLock(lockPath, fileSystem);
+    return true;
+  } finally {
+    await releaseLock(clearing, fileSystem);
+  }
+}
+
+async function isAbandoned(lockPath: string, fileSystem: WriterFileSystem): Promise<boolean> {
+  try {
+    return Date.now() - (await fileSystem.stat(lockPath)).mtimeMs > ABANDONED_LOCK_MS;
+  } catch {
+    return false;
   }
 }
 

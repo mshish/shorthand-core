@@ -1,10 +1,10 @@
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { access, chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdtemp, open, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { AI_BLOCK_END, AI_BLOCK_START, detectLineEnding, locateAiBlock, type MarkerErrorCode, type Section } from "../src/note/markers.js";
-import { ensureNoteScaffold, readCurrentBlock, writeSections } from "../src/note/writer.js";
+import { AI_BLOCK_END, AI_BLOCK_START, detectLineEnding, locateAiBlock, transcriptWikilink, type MarkerErrorCode, type Section } from "../src/note/markers.js";
+import { ensureNoteScaffold, linkTranscriptFrontmatter, readCurrentBlock, writeSections } from "../src/note/writer.js";
 
 const scratchDirectories: string[] = [];
 afterEach(async () => {
@@ -121,6 +121,70 @@ describe("BlockWriter ownership and concurrency", () => {
     releaseFirst();
     expect((await first).status).toBe("written");
   });
+
+  test("a lock left by a killed writer stops nothing; a fresh one is respected", async () => {
+    const path = await scratchNote(`${AI_BLOCK_START}\nold\n${AI_BLOCK_END}`);
+    const lock = join(dirname(path), ".note.md.shorthand-notes.lock");
+    const observed = await readCurrentBlock(path);
+    if (!observed.ok) throw new Error(observed.error.message);
+    await writeFile(lock, "");
+    expect(await writeSections(path, updatedSections, observed.value.hash, { maxOutsideEditRetries: 2 }))
+      .toEqual({ status: "retry", reason: "writer-busy" });
+    const minuteAgo = new Date(Date.now() - 60_000);
+    await utimes(lock, minuteAgo, minuteAgo);
+    expect((await writeSections(path, updatedSections, observed.value.hash)).status).toBe("written");
+    await expect(access(lock)).rejects.toThrow();
+  });
+
+  test("clearing an old lock never takes the one another writer just put in its place", async () => {
+    const path = await scratchNote(`${AI_BLOCK_START}\nold\n${AI_BLOCK_END}`);
+    const lock = join(dirname(path), ".note.md.shorthand-notes.lock");
+    const observed = await readCurrentBlock(path);
+    if (!observed.ok) throw new Error(observed.error.message);
+    await writeFile(lock, "");
+    const minuteAgo = new Date(Date.now() - 60_000);
+    await utimes(lock, minuteAgo, minuteAgo);
+    let raced = false;
+    // The other writer clears the old lock and takes a new one just after this one saw it was old.
+    const racingOpen = (async (...args: Parameters<typeof open>) => {
+      if (String(args[0]).endsWith(".clearing") && !raced) {
+        raced = true;
+        await rm(lock);
+        await writeFile(lock, "");
+      }
+      return open(...args);
+    }) as typeof open;
+    expect(await writeSections(path, updatedSections, observed.value.hash, { maxOutsideEditRetries: 1, fileSystem: { open: racingOpen } }))
+      .toEqual({ status: "retry", reason: "writer-busy" });
+    expect(raced).toBe(true);
+    await access(lock);
+    expect(await readFile(path, "utf8")).toContain("old");
+  });
+
+  test.skipIf(process.platform === "win32")("a note that is a link stays one, and the file it points to is updated", async () => {
+    const real = await scratchNote(`${AI_BLOCK_START}\nold\n${AI_BLOCK_END}`);
+    const link = join(dirname(real), "linked.md");
+    await symlink("note.md", link);
+    const observed = await readCurrentBlock(link);
+    if (!observed.ok) throw new Error(observed.error.message);
+    expect((await writeSections(link, updatedSections, observed.value.hash)).status).toBe("written");
+    expect((await linkTranscriptFrontmatter(link, "Transcripts/note")).status).toBe("written");
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+    expect(await readFile(real, "utf8")).toContain("Fresh summary");
+  });
+
+  test("a note that starts with a byte order mark keeps one properties block", async () => {
+    const path = await scratchNote("\uFEFF---\r\ntitle: Budget\r\n---\r\nbody\r\n");
+    expect((await linkTranscriptFrontmatter(path, "Transcripts/note")).status).toBe("written");
+    const linked = await readFile(path, "utf8");
+    expect(linked).toBe("\uFEFF---\r\ntitle: Budget\r\nshorthand-transcript: \"[[Transcripts/note]]\"\r\n---\r\nbody\r\n");
+    expect(transcriptWikilink(linked)).toBe("Transcripts/note");
+
+    const plain = await scratchNote("\uFEFFbody\n");
+    await linkTranscriptFrontmatter(plain, "Transcripts/note");
+    expect(await readFile(plain, "utf8")).toBe("\uFEFF---\nshorthand-transcript: \"[[Transcripts/note]]\"\n---\nbody\n");
+  });
+
   test("writing the same sections twice is byte-identical", async () => {
     const path = await scratchNote(`before\n${AI_BLOCK_START}\n${AI_BLOCK_END}\nafter`);
     const firstSnapshot = await readCurrentBlock(path);

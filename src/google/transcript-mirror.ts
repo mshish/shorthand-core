@@ -133,7 +133,7 @@ export class GoogleTranscriptMirror {
       this.#options.onError?.(`The transcript tab is no longer in Google Doc ${documentId}.`);
       return;
     }
-    // No revision: this tab is Shorthand's alone and is rewritten whole, so a
+    // No revision: only Shorthand is meant to write in this tab, so a
     // concurrent edit elsewhere in the doc (the notes tab, say) is no conflict.
     const rendered = renderSections(transcriptSections(content));
     // The body is the pushed text between Docs' index 1 and the tab's own last newline. Any

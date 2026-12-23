@@ -39,6 +39,16 @@ describe("TranscriptStore", () => {
     expect(store.ingest(0, partial(3, "me", "hello world", 200))).toMatchObject({ action: "append", delta: "world" });
   });
 
+  test("a correction keeps the right words when a speaker's timestamps stepped backwards", () => {
+    const store = new TranscriptStore();
+    store.ingest(0, begin(4));
+    store.ingest(0, partial(4, "me", "first ", 500));
+    store.ingest(0, partial(4, "me", "first second ", 300));
+    const update = store.ingest(0, partial(4, "me", "first other", 600));
+    expect(update).toMatchObject({ action: "rewrite-tail", delta: "other", preservedPrefixLength: 6 });
+    expect(update!.snapshot.commits.map(({ text }) => text)).toEqual(["first ", "other"]);
+  });
+
   test("replaces a non-extending committed prefix and requests a tail rewrite", () => {
     const store = new TranscriptStore();
     store.ingest(0, begin(4));

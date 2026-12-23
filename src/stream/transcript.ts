@@ -203,22 +203,16 @@ export class TranscriptStore {
   }
 
   #preserveSpeakerPrefix(state: MutableSession, speaker: Speaker, prefixLength: number): void {
+    // The prefix is counted in the order the words arrived. `state.commits` is in the order
+    // they were said, which differs when a speaker's own timestamps step backwards.
+    const kept = new Map<TranscriptCommit, TranscriptCommit>();
     let remaining = prefixLength;
-    const next: TranscriptCommit[] = [];
-    for (const commit of state.commits) {
-      if (commit.speaker !== speaker) {
-        next.push(commit);
-        continue;
-      }
-      if (remaining <= 0) continue;
-      if (commit.text.length <= remaining) {
-        next.push(commit);
-        remaining -= commit.text.length;
-      } else {
-        next.push({ ...commit, text: commit.text.slice(0, remaining) });
-        remaining = 0;
-      }
+    for (const commit of state.commits.filter((each) => each.speaker === speaker).sort((left, right) => left.sequence - right.sequence)) {
+      if (remaining <= 0) break;
+      kept.set(commit, commit.text.length <= remaining ? commit : { ...commit, text: commit.text.slice(0, remaining) });
+      remaining -= commit.text.length;
     }
+    const next = state.commits.flatMap((commit) => (commit.speaker === speaker ? kept.get(commit) ?? [] : commit));
     state.commits = next;
   }
 

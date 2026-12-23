@@ -199,8 +199,10 @@ describe("shorthand-notes CLI", () => {
     const result = await run(entry, [
       "capture", "--vault", vault, "--note", "meeting.md", "--fake-stream", fixture, "--exit-after-session",
     ]);
-    expect(result.code).toBe(0);
+    // Not 0: a host would report notes as saved for a recording that has none.
+    expect(result.code).toBe(1);
     expect(result.stderr).toContain("No recording is in progress");
+    expect(result.stderr.trimEnd()).toEndWith("so it has no notes.");
   }, 10_000);
 
   test("init-note creates a linked scaffold without overwriting an existing note", async () => {
@@ -857,11 +859,11 @@ process.stdout.write('{"t":"final","session":1,"speaker":"me","text":"done","emi
     const closeSpy = spyOn(SidecarWriter.prototype, "close").mockRejectedValue(new Error("close failed"));
     const exitListenersBefore = process.listenerCount("exit");
     try {
-      await expect(runCli([
+      expect(await runCli([
         "capture", "--vault", vault, "--note", note, "--sidecar", sidecar,
         "--fake-stream", fixture, "--no-reconnect", "--enhance", "--agent-stub",
         join(process.cwd(), "test", "fixtures", "fake-agent.mjs"),
-      ], process.env)).rejects.toThrow("close failed");
+      ], process.env)).toBe(1);
       const intervalIndex = setTimeoutSpy.mock.calls.findIndex((call) => (
         typeof call[1] === "number" && call[1] > 20_000 && call[1] <= DEFAULT_CONFIG.thresholds.enhancementIntervalMs
       ));

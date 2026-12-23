@@ -14,6 +14,7 @@ import {
   updateMarkdownDocument,
 } from "./markdown-document.js";
 import { hashBlock } from "./markdown-revision.js";
+import { isRenameContention, RENAME_RETRY_DELAYS_MS } from "./rename-contention.js";
 import type { SinkError } from "./sink.js";
 
 type WriterFileSystem = {
@@ -26,7 +27,6 @@ type WriterFileSystem = {
 };
 
 const DEFAULT_FILE_SYSTEM: WriterFileSystem = { access, open, readFile, rename, stat, unlink };
-const RENAME_RETRY_DELAYS_MS = [20, 40, 80, 160, 320] as const;
 
 export type NoteFileErrorCode = "note-missing" | "note-read-only" | "read-failed" | "write-failed";
 export type NoteFileError = Readonly<{
@@ -359,10 +359,6 @@ async function readNote(path: string, fileSystem: WriterFileSystem): Promise<{ o
 
 function temporaryName(path: string): string {
   return join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
-}
-
-function isRenameContention(error: unknown): boolean {
-  return ["EPERM", "EACCES", "EBUSY"].includes(errno(error) ?? "");
 }
 
 function errno(error: unknown): string | undefined {

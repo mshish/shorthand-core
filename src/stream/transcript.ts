@@ -257,11 +257,131 @@ export function enhancementDelta(update: TranscriptUpdate): string {
     return `[correction to earlier ${update.speaker} transcript] ${update.delta}`;
   }
   if (update.action === "replace-session" && update.snapshot.final !== undefined) {
-    const previouslyCommitted = update.snapshot.commits.reduce((total, commit) => total + commit.text.length, 0);
-    const newTail = update.snapshot.final.text.slice(Math.min(previouslyCommitted, update.snapshot.final.text.length));
+    const newTail = unsentTail(update.snapshot.final, update.snapshot.speakers);
     if (newTail.length === 0) return "";
     const speaker = update.snapshot.final.speaker ?? "merged speakers";
     return `[final correction for session ${update.snapshot.session}, already-sent prefix omitted, ${speaker}] ${newTail}`;
   }
   return "";
+}
+
+/** How many words in a row have to match before a place in the final counts as already sent. */
+const ANCHOR_WORDS = 4;
+/** How far ahead in what was sent the next match may be: past tidying, short of a phrase said again later. */
+const LONGEST_SKIP_WORDS = 400;
+/** How many words in a row settle a match further ahead than that. A phrase said twice is shorter. */
+const FAR_ANCHOR_WORDS = 12;
+
+/**
+ * What the final says that the partials had not already sent. The two are not the same text:
+ * the app tidies the final (filler words, punctuation, casing) and labels each turn when there
+ * are two speakers. So the two are walked through together, word by word, and what is left
+ * after the last words they share is new. When they can't be matched up it sends more, not
+ * less: words the note taker sees twice do no harm, and words it never sees are missing from
+ * the notes.
+ */
+function unsentTail(final: Readonly<{ text: string; speaker?: Speaker }>, sent: readonly SpeakerTranscript[]): string {
+  const turns = final.speaker === undefined ? labelledTurns(final.text) : undefined;
+  if (turns === undefined) {
+    const said = words(final.text);
+    return tailFrom(final.text, said, matchUp(said, words(sent.map((lane) => lane.text).join(" "))).next);
+  }
+
+  // The labels are translated, so nothing says which speaker each one is: take the pairing
+  // under which more of the final matches.
+  const labels = [...new Set(turns.map((turn) => turn.label))];
+  const said = labels.map((label) => turns.filter((turn) => turn.label === label).flatMap((turn) => turn.words));
+  const lanes = [words(sent[0]?.text ?? ""), words(sent[1]?.text ?? "")];
+  const [first, second] = [[0, 1], [1, 0]].map((pairing) => said.map((list, index) => matchUp(list, lanes[pairing[index]!]!)));
+  const matched = (pairing: readonly MatchedUp[]) => pairing.reduce((total, match) => total + match.words, 0);
+  const best = matched(first!) >= matched(second!) ? first! : second!;
+
+  const passed = labels.map(() => 0);
+  return turns
+    .map((turn) => {
+      const speaker = labels.indexOf(turn.label);
+      const alreadySent = best[speaker]!.next - passed[speaker]!;
+      passed[speaker]! += turn.words.length;
+      const tail = tailFrom(turn.text, turn.words, alreadySent);
+      return tail.length === 0 ? "" : `${turn.label}: ${tail}`;
+    })
+    .filter((turn) => turn.length > 0)
+    .join("\n");
+}
+
+type Turn = Readonly<{ label: string; text: string; words: readonly Word[] }>;
+
+/** A two-speaker final's turns, one a line; undefined when it isn't laid out that way. */
+function labelledTurns(text: string): readonly Turn[] | undefined {
+  const turns: Turn[] = [];
+  for (const line of text.split("\n").filter((each) => each.trim().length > 0)) {
+    const label = /^([^:]{1,40}): /.exec(line)?.[1];
+    if (label === undefined) return undefined;
+    const said = line.slice(label.length + 2);
+    turns.push({ label, text: said, words: words(said) });
+  }
+  const labels = new Set(turns.map((turn) => turn.label)).size;
+  return labels === 1 || labels === 2 ? turns : undefined;
+}
+
+type Word = Readonly<{ key: string; end: number }>;
+
+/** Scripts written without spaces count one character as a word, so a match can start inside a sentence. */
+const UNSPACED = String.raw`\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}`;
+const WORD = new RegExp(`[${UNSPACED}]|(?:(?![${UNSPACED}])[\\p{L}\\p{N}\\p{M}])+`, "gu");
+
+function words(text: string): readonly Word[] {
+  return [...text.matchAll(WORD)].map((match) => ({ key: match[0].toLowerCase(), end: match.index + match[0].length }));
+}
+
+type MatchedUp = Readonly<{ next: number; words: number }>;
+
+/**
+ * Walks `said` and `sent` forwards together. `next` is the first word of `said` after the last
+ * place they agree. Going forwards only is what keeps a phrase said again at the end from
+ * passing for the first time it was said.
+ */
+function matchUp(said: readonly Word[], sent: readonly Word[]): MatchedUp {
+  const size = Math.min(ANCHOR_WORDS, said.length, sent.length);
+  if (size === 0) return { next: 0, words: 0 };
+  if (sent.length < ANCHOR_WORDS) {
+    // An "okay" or two is no landmark: it can turn up anywhere in the final. It only counts
+    // where it was said, at the start.
+    return sent.every((word, index) => said[index]?.key === word.key) ? { next: size, words: 1 } : { next: 0, words: 0 };
+  }
+  const run = (list: readonly Word[], start: number) => list.slice(start, start + size).map((word) => word.key).join(" ");
+  const places = new Map<string, number[]>();
+  for (let start = 0; start + size <= sent.length; start += 1) {
+    const key = run(sent, start);
+    const found = places.get(key);
+    if (found === undefined) places.set(key, [start]);
+    else found.push(start);
+  }
+  let from = 0;
+  let next = 0;
+  let matched = 0;
+  for (let start = 0; start + size <= said.length; start += 1) {
+    const place = places.get(run(said, start))?.find((each) => each >= from
+      && (each - from <= LONGEST_SKIP_WORDS || agreeFor(FAR_ANCHOR_WORDS, said, start, sent, each)));
+    if (place === undefined) continue;
+    from = place + 1;
+    next = start + size;
+    matched += 1;
+  }
+  return { next, words: matched };
+}
+
+function agreeFor(count: number, said: readonly Word[], start: number, sent: readonly Word[], place: number): boolean {
+  for (let index = 0; index < count; index += 1) {
+    const word = said[start + index];
+    if (word === undefined || word.key !== sent[place + index]?.key) return false;
+  }
+  return true;
+}
+
+/** `text` from its word number `next` on. */
+function tailFrom(text: string, list: readonly Word[], next: number): string {
+  if (next <= 0) return text;
+  if (next >= list.length) return "";
+  return text.slice(list[next - 1]!.end).replace(/^[^\p{L}\p{N}]+/u, "");
 }

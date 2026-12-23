@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { isRenameContention, RENAME_RETRY_DELAYS_MS } from "./rename-contention.js";
 import { sessionKey, type SessionSnapshot, type TranscriptUpdate } from "../stream/transcript.js";
 
 export const SIDECAR_SENTINEL = "# Shorthand Transcript";
@@ -81,12 +82,34 @@ class FileSystemSidecarStore implements SidecarStore {
       await handle.sync();
       await handle.close();
       handle = undefined;
-      await this.#fs.rename(temporaryPath, this.describe);
+      await this.#renameWithRetry(temporaryPath, current);
       return candidate.value;
     } catch (error) {
       await handle?.close().catch(() => {});
       await this.#fs.unlink(temporaryPath).catch(() => {});
       throw error;
+    }
+  }
+
+  /**
+   * On Windows a virus scanner, a sync client or an open editor can hold the target for a
+   * moment, and the rename fails with a sharing violation. The closing flush has no later
+   * flush to repair it, so without this the end of the meeting would be missing.
+   */
+  async #renameWithRetry(temporaryPath: string, expected: string | undefined): Promise<void> {
+    for (let retry = 0; ; retry += 1) {
+      try {
+        await this.#fs.rename(temporaryPath, this.describe);
+        return;
+      } catch (error) {
+        const delayMs = RENAME_RETRY_DELAYS_MS[retry];
+        if (delayMs === undefined || !isRenameContention(error)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        // Whoever held the file may have been saving it. Their edit wins, as in `process`.
+        if (await this.#readCurrent() !== expected) {
+          throw new Error(`Sidecar changed outside Shorthand during capture: ${this.describe}`);
+        }
+      }
     }
   }
 
@@ -229,7 +252,9 @@ export class SidecarWriter extends EventEmitter<SidecarWriterEvents> {
       }
       return { base: this.#base, targetEstablished: true };
     }
-    if (current === undefined) return { base: this.#base, targetEstablished: true };
+    // Blank counts as absent: following the note's `[[transcript]]` link before the first
+    // flush makes Obsidian create the file empty, and there is nothing in it to protect.
+    if (current === undefined || current.trim() === "") return { base: this.#base, targetEstablished: true };
 
     const existing = current;
     const firstLine = existing.split(/\r?\n/, 1)[0];

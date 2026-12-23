@@ -156,17 +156,29 @@ describe("Google Docs round trip through the API's own document shape", () => {
     expect(fake.tables()).toEqual([[["Option", "Owner"], ["A", "Mike"]], [["Book early."]]]);
   });
 
-  test("a failed second batch leaves empty tables, and the next pass repairs them", async () => {
+  test("a second batch that fails once is tried again before the write reports anything", async () => {
     const fake = new FakeDocs();
     const sections = [{ heading: "Owners", markdown: "| Owner | Task |\n|---|---|\n| Mike | Deck |" }];
     fake.failBatch = (_requests, batchNumber) => (batchNumber === 1 ? 503 : undefined);
-    expect(await sinkOn(fake).write(sections, fake.revisionId)).toEqual({ status: "busy" });
+    expect(await sinkOn(fake).write(sections, fake.revisionId)).toMatchObject({ status: "written" });
+    expect(fake.tables()).toEqual([[["Owner", "Task"], ["Mike", "Deck"]]]);
+  });
+
+  test("tables left empty by a write are never read back as the notes, and finish() fills them", async () => {
+    const fake = new FakeDocs();
+    const sections = [{ heading: "Owners", markdown: "| Owner | Task |\n| --- | --- |\n| Mike | Deck |" }];
+    const sink = sinkOn(fake);
+    await sink.begin();
+    const before = fake.batches.length;
+    fake.failBatch = (_requests, batchNumber) => (batchNumber > before ? 503 : undefined);
+    expect(await sink.write(sections, fake.revisionId)).toEqual({ status: "busy" });
     expect(fake.tables()).toEqual([[["", ""], ["", ""]]]);
     fake.failBatch = undefined;
-    const read = await sinkOn(fake).read();
-    if (!read.ok) throw new Error("expected ok");
-    expect(await sinkOn(fake).write(sections, read.value.revision)).toMatchObject({ status: "written" });
+    // The agent is told the sections it reads are authoritative, so blanks here would stay blank.
+    expect(await readSections(sink)).toEqual(sections);
+    await sink.finish("complete");
     expect(fake.tables()).toEqual([[["Owner", "Task"], ["Mike", "Deck"]]]);
+    expect(await readSections(sink)).toEqual(sections);
   });
 
   test("a second batch Docs rejects outright is reported as an error, not retried as stale", async () => {

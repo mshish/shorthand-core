@@ -307,7 +307,8 @@ the seam is real. This is the whole translation layer:
 | `404 Not Found` | `{ status: "error", error: sinkError("not-found", …) }` | `not-found` |
 | `2xx`, body unchanged | `{ status: "unchanged", revision }` | — |
 | `2xx`, body stored | `{ status: "written", revision }` | — |
-| `5xx`, timeouts, socket errors | `transport` | `transport` |
+| `408`, `5xx`, timeouts, socket errors | `{ status: "busy" }` | `busySinkError(msg)` |
+| An answer core cannot use (no revision, unparseable body) | `transport` | `transport` |
 | Response shape core cannot own (missing block, duplicated region) | `invalid-target` | `invalid-target` |
 | Sections that cannot be represented as blocks | `invalid-content` | — |
 
@@ -315,8 +316,9 @@ Notes that are easy to get wrong:
 
 - **`Retry-After` is seconds; `retryAfterMs` is milliseconds.** Multiply. It must be positive
   when present — the conformance suite checks.
-- **`503` with `Retry-After` is `busy`, not `transport`.** The distinction is whether core
-  should re-queue cheaply or treat the pass as failed.
+- **A network that is down is `busy`, not `transport`.** The distinction is whether core
+  should re-queue cheaply or treat the pass as failed, and three failed reads in a row turn
+  notes off for the rest of the capture. A Wi-Fi drop of about a minute reaches that.
 - **Do not map `429` to `error` with code `busy`** on the *write* path. Return
   `{ status: "busy" }`. The `busy` error *code* is for the read path, where there is no
   status union to carry it.

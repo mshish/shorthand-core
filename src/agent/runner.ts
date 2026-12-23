@@ -105,6 +105,8 @@ type RunnerContext = {
   requeuedTranscript: string;
   requeueCount: number;
   lastPassFinishedAt: number;
+  /** How long the target asked to be left alone after that pass; 0 when it did not say. */
+  targetBackoffMs: number;
   passCount: number;
   consecutiveReadFailures: number;
   sessionId: string | undefined;
@@ -173,7 +175,7 @@ export class EnhanceRunner {
         passTimeout: this.#options.timeoutMs,
         remainingInterval: ({ context }) => Math.max(
           0,
-          this.#options.minIntervalMs - (this.#now() - context.lastPassFinishedAt),
+          this.#passIntervalMs(context) - (this.#now() - context.lastPassFinishedAt),
         ),
         remainingDuration: () => Math.max(
           0,
@@ -183,7 +185,7 @@ export class EnhanceRunner {
       guards: {
         hasEnoughCharacters: ({ context }) => pendingCharacters(context) >= this.#options.minNewChars,
         canStartTick: ({ context }) => pendingCharacters(context) >= this.#options.minNewChars
-          && this.#now() - context.lastPassFinishedAt >= this.#options.minIntervalMs,
+          && this.#now() - context.lastPassFinishedAt >= this.#passIntervalMs(context),
         liveTicksDisabled: ({ context }) => !context.liveTicksEnabled,
         liveTicksAllowed: ({ context }) => !context.liveTicksStopped,
         resultDisablesReadFailures: ({ context, event }) => {
@@ -234,6 +236,7 @@ export class EnhanceRunner {
         requeuedTranscript: "",
         requeueCount: 0,
         lastPassFinishedAt: Number.NEGATIVE_INFINITY,
+        targetBackoffMs: 0,
         passCount: 0,
         consecutiveReadFailures: 0,
         sessionId: undefined,
@@ -435,6 +438,11 @@ export class EnhanceRunner {
     await this.#options.agent.dispose?.();
   }
 
+  /** docs/CONTRACT.md §2.2: a `busy` target's own `retryAfterMs` is honoured, never undercut. */
+  #passIntervalMs(context: RunnerContext): number {
+    return Math.max(this.#options.minIntervalMs, context.targetBackoffMs);
+  }
+
   #syncExpiry(): void {
     if (this.#stopped) return;
     if (this.#now() - this.#startedAt >= this.#options.maxDurationMs) this.#actor.send({ type: "EXPIRE" });
@@ -495,7 +503,9 @@ export class EnhanceRunner {
     const shouldDisable = nextReadFailures >= this.#options.maxConsecutiveReadFailures;
     const needsRequeue = timedOut || crashed || result?.kind === "skipped" || result?.kind === "requeued" || result?.kind === "failed";
     const retention = needsRequeue
-      ? this.#requeue(context, current.input)
+      // `busy` must never count toward a permanent limit (docs/CONTRACT.md §2.2): the
+      // target will come back, and `maxRequeuedCharacters` already bounds what is held.
+      ? this.#requeue(context, current.input, result?.kind === "requeued" && result.reason === "busy")
       : { disposition: "retained" as const, state: {} };
     let outcome: PassOutcome;
 
@@ -578,6 +588,7 @@ export class EnhanceRunner {
         ? result.sessionId
         : isResumableSessionId(current.metrics.sessionId) ? current.metrics.sessionId : context.sessionId,
       lastPassFinishedAt: this.#now(),
+      targetBackoffMs: result?.kind === "requeued" ? result.retryAfterMs ?? 0 : 0,
       lastDecline: result?.kind === "not-ready" ? result.reason : undefined,
       current: undefined,
       idleWaiters: [],
@@ -587,8 +598,9 @@ export class EnhanceRunner {
   #requeue(
     context: RunnerContext,
     input: PassInput,
+    targetBusy: boolean,
   ): Readonly<{ disposition: "retained" | "dropped"; state: Partial<RunnerContext> }> {
-    const nextCount = input.requeueCount + 1;
+    const nextCount = input.requeueCount + (targetBusy ? 0 : 1);
     if (nextCount > this.#options.maxRequeuesPerDelta) return { disposition: "dropped", state: {} };
     const joined = joinTranscript(input.transcript, context.requeuedTranscript);
     const tailLength = Math.max(0, this.#options.maxRequeuedCharacters - REQUEUE_DROP_MARKER.length - 1);

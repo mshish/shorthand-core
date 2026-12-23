@@ -1,4 +1,4 @@
-import type { DocsApiError, DocsTab, DocsTable, GoogleDocsApi } from "./docs-client.js";
+import { isTransientDocsError, type DocsApiError, type DocsTab, type DocsTable, type GoogleDocsApi } from "./docs-client.js";
 import type { RenderedSections } from "./renderer.js";
 import { buildTableFillRequests, buildWriteRequests } from "./requests.js";
 import { DEFAULT_TEXT_WIDTH_PT } from "./table-widths.js";
@@ -22,7 +22,18 @@ export type TabWriteResult =
    * document is still at the revision the batch named. Retrying such a write as stale would
    * send the same bad requests forever.
    */
-  | Readonly<{ ok: false; error: DocsApiError; rejected: boolean }>;
+  | Readonly<{
+    ok: false;
+    error: DocsApiError;
+    rejected: boolean;
+    /** The text and the tables went in, but the tables' cells did not. */
+    tablesEmpty?: boolean;
+  }>;
+
+/** Waits before trying a failed table fill again, while the pass it belongs to is still open. */
+const FILL_RETRY_DELAYS_MS = [500, 2_000] as const;
+/** A longer wait than this is the next pass's job; this one must not spend its whole budget here. */
+const MAX_FILL_RETRY_WAIT_MS = 10_000;
 
 /**
  * Rewrites a whole tab. Notes without tables go in one atomic batch. Notes with tables take
@@ -33,9 +44,9 @@ export type TabWriteResult =
  * second batch also sizes each table's columns to its content, from the page width that
  * same read reports; widths are not part of the notes, so read-back never sees them.
  *
- * The pair is not atomic. When the second batch fails, the tab is left with empty tables
- * and the caller reports the failure; the next pass reads those tables back empty, sees they
- * differ from the notes, and rewrites the tab, which repairs them.
+ * The pair is not atomic. A second batch that fails for a transient reason is tried again
+ * here, because until it lands the tab shows empty tables. If it still fails the result says
+ * `tablesEmpty`, and the caller must not take the tab's blank tables for the notes.
  */
 export async function writeTab(options: TabWriteOptions): Promise<TabWriteResult> {
   const { api, documentId, tabId, rendered } = options;
@@ -44,6 +55,18 @@ export async function writeTab(options: TabWriteOptions): Promise<TabWriteResult
   const written = await send(api, documentId, first, options.revision, options.revision);
   if (!written.ok || rendered.tables.length === 0) return written;
 
+  for (let retry = 0; ; retry += 1) {
+    const filled = await fillTables(options, written.revisionId);
+    if (filled.ok) return filled;
+    const delayMs = Math.max(FILL_RETRY_DELAYS_MS[retry] ?? Infinity, filled.error.retryAfterMs ?? 0);
+    if (delayMs > MAX_FILL_RETRY_WAIT_MS || !isTransientDocsError(filled.error)) return { ...filled, tablesEmpty: true };
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+}
+
+/** The second batch: finds the empty tables the first one inserted and fills their cells. */
+async function fillTables(options: TabWriteOptions, revision: string | undefined): Promise<TabWriteResult> {
+  const { api, documentId, tabId, rendered } = options;
   const read = await api.getDocument(documentId);
   if (!read.ok) return { ok: false, error: read.error, rejected: false };
   const tab = findTab(read.value.tabs, tabId);
@@ -63,7 +86,7 @@ export async function writeTab(options: TabWriteOptions): Promise<TabWriteResult
   }
   const fill = buildTableFillRequests(tabId, inserted, rendered.tables, tab.textWidthPt ?? DEFAULT_TEXT_WIDTH_PT);
   // A 400 here is judged against the read just made, which is what the document is at now.
-  return send(api, documentId, fill, written.revisionId, read.value.revisionId);
+  return send(api, documentId, fill, revision, read.value.revisionId);
 }
 
 async function send(

@@ -11,7 +11,8 @@ import { docs, type docs_v1 } from "@googleapis/docs";
 import { OAuth2Client } from "google-auth-library";
 import type { TokenProvider } from "../auth/token-provider.js";
 
-export type DocsApiError = Readonly<{ httpStatus: number; retryAfterMs?: number; message: string; cause?: unknown }>;
+/** `httpStatus` is 0 when there was no usable answer; `malformed` tells an answer core cannot read from none at all. */
+export type DocsApiError = Readonly<{ httpStatus: number; retryAfterMs?: number; message: string; cause?: unknown; malformed?: true }>;
 export type DocsApiResult<T> = { ok: true; value: T } | { ok: false; error: DocsApiError };
 
 export type DocsListKind = "numbered" | "checkbox";
@@ -77,10 +78,18 @@ export interface GoogleDocsApi {
 
 type DocsResource = Pick<docs_v1.Docs, "documents">;
 
+/**
+ * How long one request may go unanswered. Neither gaxios nor node-fetch has a default, and a
+ * laptop that slept or changed networks leaves sockets that never answer and never fail.
+ */
+export const GOOGLE_REQUEST_TIMEOUT_MS = 30_000;
+
 export class GoogleApiDocsClient implements GoogleDocsApi {
   readonly #documents: DocsResource["documents"];
+  readonly #request: Readonly<{ timeout: number }>;
 
-  constructor(tokenProvider: TokenProvider, docsResource?: DocsResource) {
+  constructor(tokenProvider: TokenProvider, docsResource?: DocsResource, options: Readonly<{ requestTimeoutMs?: number }> = {}) {
+    this.#request = { timeout: options.requestTimeoutMs ?? GOOGLE_REQUEST_TIMEOUT_MS };
     if (docsResource !== undefined) {
       this.#documents = docsResource.documents;
       return;
@@ -133,7 +142,7 @@ export class GoogleApiDocsClient implements GoogleDocsApi {
 
   async getDocument(documentId: string): Promise<DocsApiResult<GetDocumentValue>> {
     try {
-      const response = await this.#documents.get({ documentId, includeTabsContent: true });
+      const response = await this.#documents.get({ documentId, includeTabsContent: true }, this.#request);
       const revisionId = response.data.revisionId;
       // docs/CONTRACT.md §2.3 requires revision to be a non-empty string. Silently
       // defaulting to "" here would hand that empty string straight back as the
@@ -142,7 +151,7 @@ export class GoogleApiDocsClient implements GoogleDocsApi {
       if (revisionId === undefined || revisionId === null || revisionId.length === 0) {
         return {
           ok: false,
-          error: { httpStatus: 0, message: "Docs API response carried no revisionId", cause: response.data },
+          error: { httpStatus: 0, message: "Docs API response carried no revisionId", cause: response.data, malformed: true },
         };
       }
       const tabs = (response.data.tabs ?? []).map(toDocsTab);
@@ -164,12 +173,12 @@ export class GoogleApiDocsClient implements GoogleDocsApi {
           requests: [...requests],
           ...(targetRevisionId === undefined ? {} : { writeControl: { targetRevisionId } }),
         },
-      });
+      }, this.#request);
       const revisionId = response.data.writeControl?.requiredRevisionId;
       if (revisionId === undefined || revisionId === null || revisionId.length === 0) {
         return {
           ok: false,
-          error: { httpStatus: 0, message: "Docs API response carried no revisionId", cause: response.data },
+          error: { httpStatus: 0, message: "Docs API response carried no revisionId", cause: response.data, malformed: true },
         };
       }
       return { ok: true, value: { revisionId } };
@@ -188,12 +197,12 @@ export class GoogleApiDocsClient implements GoogleDocsApi {
       const response = await this.#documents.batchUpdate({
         documentId,
         requestBody: { requests: [{ addDocumentTab: { tabProperties } }] },
-      });
+      }, this.#request);
       const tabId = response.data.replies?.[0]?.addDocumentTab?.tabProperties?.tabId;
       if (tabId === undefined || tabId === null || tabId.length === 0) {
         return {
           ok: false,
-          error: { httpStatus: 0, message: "Docs API response carried no tabId for the new tab", cause: response.data },
+          error: { httpStatus: 0, message: "Docs API response carried no tabId for the new tab", cause: response.data, malformed: true },
         };
       }
       return { ok: true, value: { tabId } };
@@ -429,4 +438,13 @@ function toDocsApiError(error: unknown): DocsApiError {
     : undefined;
   const message = error instanceof Error ? error.message : String(error);
   return { httpStatus: status, ...(retryAfterMs === undefined ? {} : { retryAfterMs }), message, cause: error };
+}
+
+/**
+ * A failure that says nothing about the document or the request: no answer at all, or one of
+ * Google's own 408, 429 or 5xx. The same call can succeed a moment later.
+ */
+export function isTransientDocsError(error: DocsApiError): boolean {
+  if (error.httpStatus === 0) return error.malformed !== true;
+  return error.httpStatus === 408 || error.httpStatus === 429 || error.httpStatus >= 500;
 }

@@ -628,7 +628,7 @@ describe("EnhanceRunner wall-clock window and failure isolation", () => {
       agent,
       maxRequeuedCharacters: 64,
       maxRequeuesPerDelta: 2,
-      sink: new FakeSink({ cwd: process.cwd(), write: async () => ({ status: "busy", retryAfterMs: 250 }) }),
+      sink: new FakeSink({ cwd: process.cwd(), write: async () => ({ status: "stale" }) }),
       onStatus: (status) => statuses.push(status),
     });
     runner.appendTranscript("x".repeat(200));
@@ -805,7 +805,7 @@ describe("EnhanceRunner wall-clock window and failure isolation", () => {
     });
     runner.appendTranscript("retry me");
     expect(await runner.tick()).toEqual({ status: "requeued", reason: expectedReason, ...expectedHint });
-    expect((await runner.tick()).status).toBe("completed");
+    expect((await runner.enhanceNow("tick")).status).toBe("completed");
     expect(tag(agent.requests[0]!.prompt, "new_committed_transcript")).toBe("retry me");
     expect(tag(agent.requests[1]!.prompt, "new_committed_transcript")).toBe("retry me");
   });
@@ -852,8 +852,10 @@ describe("EnhanceRunner wall-clock window and failure isolation", () => {
     const agent = new FakeAgent([Promise.resolve(response())]);
     const statuses: EnhanceStatus[] = [];
     let reads = 0;
+    let now = 0;
     const runner = makeRunner({
       agent,
+      now: () => now,
       maxConsecutiveReadFailures: 3,
       sink: new FakeSink({
         cwd: process.cwd(),
@@ -869,11 +871,37 @@ describe("EnhanceRunner wall-clock window and failure isolation", () => {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       expect(await runner.tick()).toEqual({ status: "requeued", reason: "busy", retryAfterMs: 500 });
       expect(runner.state.enhancementEnabled).toBe(true);
+      // The target's own wait is honoured even where the runner's interval would allow a pass.
+      expect(await runner.tick()).toEqual({ status: "not-ready", reason: "interval" });
+      now += 500;
     }
     expect(statuses.some(({ kind }) => kind === "error")).toBe(false);
     expect(agent.requests).toHaveLength(0);
     expect((await runner.tick()).status).toBe("completed");
     expect(tag(agent.requests[0]!.prompt, "new_committed_transcript")).toBe("keep capturing");
+  });
+
+  test("a busy target never costs transcript, however long it lasts", async () => {
+    const agent = new FakeAgent([Promise.resolve(response())]);
+    let busy = true;
+    const runner = makeRunner({
+      agent,
+      maxRequeuesPerDelta: 3,
+      sink: new FakeSink({
+        cwd: process.cwd(),
+        read: async () => (busy
+          ? { ok: false, error: busySinkError("network down") }
+          : { ok: true, value: { sections: SECTIONS, userNotes: USER_NOTES, revision: "revision" } }),
+      }),
+    });
+    const said = ["one", "two", "three", "four", "five", "six"];
+    for (const line of said) {
+      runner.appendTranscript(line);
+      expect((await runner.tick()).status).toBe("requeued");
+    }
+    busy = false;
+    expect((await runner.enhanceNow("link")).status).toBe("completed");
+    expect(tag(agent.requests[0]!.prompt, "new_committed_transcript")).toBe(said.join("\n"));
   });
 
   test("marker-bearing model output is rejected before the writer is called", async () => {

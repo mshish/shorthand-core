@@ -121,7 +121,7 @@ describe("GoogleDocsNoteSink.read", () => {
   });
 
   test.each([
-    [401, "forbidden"], [403, "forbidden"], [404, "not-found"], [429, "busy"], [500, "transport"],
+    [401, "forbidden"], [403, "forbidden"], [404, "not-found"], [408, "busy"], [429, "busy"], [500, "busy"], [502, "busy"], [0, "busy"],
   ])("httpStatus %d maps to read error code %s", async (httpStatus, code) => {
     const sink = new GoogleDocsNoteSink({
       documentId: "d1", tabId: "owned",
@@ -142,7 +142,7 @@ describe("GoogleDocsNoteSink.read", () => {
     const cause = new Error("underlying gaxios failure");
     const sink = new GoogleDocsNoteSink({
       documentId: "d1", tabId: "owned",
-      api: fakeApi({ getDocument: async () => ({ ok: false, error: { httpStatus: 500, message: "x", cause } }) }),
+      api: fakeApi({ getDocument: async () => ({ ok: false, error: { httpStatus: 0, message: "x", cause, malformed: true } }) }),
     });
     const result = await sink.read();
     expect(result).toMatchObject({ ok: false, error: { code: "transport", cause } });
@@ -298,7 +298,7 @@ describe("GoogleDocsNoteSink.write", () => {
     const cause = new Error("underlying gaxios failure");
     const sink = new GoogleDocsNoteSink({
       documentId: "d1", tabId: "owned",
-      api: fakeApi({ batchUpdate: async () => ({ ok: false, error: { httpStatus: 500, message: "x", cause } }) }),
+      api: fakeApi({ batchUpdate: async () => ({ ok: false, error: { httpStatus: 0, message: "x", cause, malformed: true } }) }),
     });
     const result = await sink.write([{ heading: "Summary", markdown: "x" }], "rev1");
     expect(result).toMatchObject({ status: "error", error: { code: "transport", cause } });

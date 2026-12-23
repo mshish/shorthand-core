@@ -125,6 +125,7 @@ the app request timeout, which is the app's.
 | `shutdownTimeoutMs` | 12_000 | Whole-process shutdown before force-stopping the follow-stream child. Not the bound on a stuck enhancement pass — see `enhancement.shutdownGraceMs` in the "Bounds while a pass runs" table above. |
 | `sidecarFlushIntervalMs` | 250 | Transcript sidecar write batching |
 | app request timeout | 15 min | One `http.fetch` or `ws.open` on the app request socket, **enforced by the Shorthand app**. `ShorthandAppClient` mirrors it so a connected-but-silent app cannot leave a promise pending forever. It sits outside `timeoutMs`: a pass whose provider call is still in flight is abandoned by the runner's own deadline long before this one fires, and this exists only to bound a request no runner is waiting on. Not configurable from core — the app is the enforcer. |
+| `DEFAULT_ACP_TIMEOUT_MS` | 60_000 | One ACP handshake request (`src/agent/acp-client.ts`). A prompt is bounded by the pass's own `timeoutMs` instead; this applies to it only for a caller that passes no signal |
 
 ## Known sharp edges
 

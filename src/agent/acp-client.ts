@@ -14,7 +14,18 @@ import {
 import { CORE_VERSION } from "../config.js";
 import { Utf8LineReader } from "../ndjson.js";
 
+/**
+ * One request's bound when the caller gave neither `timeoutMs` nor an abort signal, and the
+ * bound on the handshake either way. A prompt that carries a signal is left to the caller's
+ * own deadline: `EnhanceRunner` allows a pass far longer than this, and a real pass needs it.
+ */
 export const DEFAULT_ACP_TIMEOUT_MS = 60_000;
+/** How long an agent gets to end after being asked, before it is made to. */
+const KILL_GRACE_MS = 2_000;
+/** How long a dead agent's last output may take to arrive while something it started keeps the pipe open. */
+const EXIT_DRAIN_MS = 250;
+/** Enough of an agent's stderr to explain a failure, for a process that lives for hours. */
+const MAX_STDERR_CHARACTERS = 8_192;
 
 /**
  * Resolves the path to the Cursor CLI or an ACP-compatible agent executable.
@@ -124,20 +135,20 @@ export type AcpAgentClientOptions = Readonly<{
   spawnFn?: typeof spawn;
 }>;
 
-export const ACP_JSON_OUTPUT_DIRECTIVE = `CRITICAL OUTPUT REQUIREMENT:
-You must respond with ONLY a single raw JSON object matching this schema:
-{
-  "sections": [
-    {
-      "heading": "string (one line, no level-two headings)",
-      "markdown": "string (Obsidian-flavored markdown)"
-    }
-  ]
-}
+/**
+ * ACP has no output schema of its own, so the shape is asked for in words. Built from the
+ * request's schema, not written out here: a copy goes stale, and one that listed only
+ * `sections` told the agent to leave out the title and the meeting-ended report.
+ */
+export function acpJsonOutputDirective(outputSchema: Readonly<Record<string, unknown>>): string {
+  return `CRITICAL OUTPUT REQUIREMENT:
+You must respond with ONLY a single raw JSON object matching this JSON Schema:
+${JSON.stringify(outputSchema)}
 
 DO NOT include any introductory or concluding conversational prose.
 DO NOT wrap the output in explanations.
 Output ONLY the valid JSON object starting with "{" and ending with "}".`;
+}
 
 export type AcpSpawn = Readonly<{ command: string; args: string[]; windowsVerbatimArguments?: boolean }>;
 
@@ -257,6 +268,9 @@ function extractTextFromChunk(update: unknown): string {
   return "";
 }
 
+/** The agent was still at it when the time was up or the caller gave up. */
+class AcpNoAnswerError extends AgentQueryError {}
+
 interface AcpTransportBridge {
   write(message: Record<string, unknown>): Promise<void> | void;
   close(): Promise<void> | void;
@@ -281,6 +295,7 @@ export class AcpAgentClient implements AgentClient {
     }
   >();
   readonly #sessionListeners = new Map<string, Set<(update: unknown) => void>>();
+  readonly #closing = new Set<Promise<void>>();
   #disposePromise: Promise<void> | undefined;
 
   constructor(options: AcpAgentClientOptions = {}) {
@@ -303,10 +318,31 @@ export class AcpAgentClient implements AgentClient {
       throw new AgentQueryError("Agent query aborted.");
     }
 
-    const timeoutMs = this.#options.timeoutMs ?? DEFAULT_ACP_TIMEOUT_MS;
+    const handshake = { timeoutMs: this.#options.timeoutMs ?? DEFAULT_ACP_TIMEOUT_MS, signal: request.signal };
 
     await this.#ensureConnection();
+    const bridge = this.#bridge;
+    try {
+      return await this.#converse(request, handshake);
+    } catch (error) {
+      // It may be slow or it may be stuck, and there is no telling which. A new process is
+      // ready in seconds; waiting on this one again could cost every pass that is left, and
+      // whatever it goes on to say would be read as the next pass's answer.
+      if (error instanceof AcpNoAnswerError && bridge !== undefined && this.#bridge === bridge) {
+        if (this.#activeSessionId !== undefined) this.#notify("session/cancel", { sessionId: this.#activeSessionId });
+        this.#handleBridgeError(bridge, error);
+        // Not awaited here, only by `dispose`: the caller may want to try again at once.
+        const closing = Promise.resolve(bridge.close()).catch(() => {}).finally(() => this.#closing.delete(closing));
+        this.#closing.add(closing);
+      }
+      throw error;
+    }
+  }
 
+  async #converse(
+    request: AgentQueryRequest,
+    handshake: Readonly<{ timeoutMs: number; signal: AbortSignal | undefined }>,
+  ): Promise<AgentQueryResponse> {
     if (!this.#initialized) {
       await this.#request(
         "initialize",
@@ -315,10 +351,12 @@ export class AcpAgentClient implements AgentClient {
           clientInfo: { name: "shorthand-core", version: CORE_VERSION },
           clientCapabilities: {},
         },
-        timeoutMs,
+        handshake,
       );
-
-      const sessionResult = (await this.#request(
+      this.#initialized = true;
+    }
+    if (this.#activeSessionId === undefined || request.sessionId !== this.#activeSessionId) {
+      const sessionResult = await this.#request(
         "session/new",
         {
           cwd: this.#scratchDir,
@@ -326,38 +364,20 @@ export class AcpAgentClient implements AgentClient {
           mode: this.#options.mode ?? "ask",
           ...(this.#options.model ? { model: this.#options.model } : {}),
         },
-        timeoutMs,
-      )) as { sessionId?: string };
-
+        handshake,
+      );
       if (!isRecord(sessionResult) || typeof sessionResult.sessionId !== "string") {
         throw new AgentQueryError("ACP agent did not return a valid sessionId from session/new.");
       }
       this.#activeSessionId = sessionResult.sessionId;
-      this.#initialized = true;
-    } else {
-      if (request.sessionId !== undefined && request.sessionId === this.#activeSessionId) {
-        // Reuse active session
-      } else {
-        const sessionResult = (await this.#request(
-          "session/new",
-          {
-            cwd: this.#scratchDir,
-            mcpServers: [],
-            mode: this.#options.mode ?? "ask",
-            ...(this.#options.model ? { model: this.#options.model } : {}),
-          },
-          timeoutMs,
-        )) as { sessionId?: string };
-
-        if (!isRecord(sessionResult) || typeof sessionResult.sessionId !== "string") {
-          throw new AgentQueryError("ACP agent did not return a valid sessionId from session/new.");
-        }
-        this.#activeSessionId = sessionResult.sessionId;
-      }
     }
 
-    const sessionId = this.#activeSessionId!;
-    const fullPrompt = `${request.prompt}\n\n${ACP_JSON_OUTPUT_DIRECTIVE}`;
+    const sessionId = this.#activeSessionId;
+    // ACP has no system prompt either. It goes in the turn itself, on every turn: it carries
+    // the rules for treating the transcript as untrusted, and the user's own guidance.
+    const fullPrompt = [request.systemPrompt, request.prompt, acpJsonOutputDirective(request.outputSchema)]
+      .filter((part) => part.length > 0)
+      .join("\n\n");
     const chunks: string[] = [];
 
     const onUpdate = (update: unknown) => {
@@ -366,37 +386,25 @@ export class AcpAgentClient implements AgentClient {
     };
     this.#addSessionListener(sessionId, onUpdate);
 
-    let promptRequestId: number | undefined;
-    let abortListener: (() => void) | undefined;
-    const abortPromise = new Promise<never>((_, reject) => {
-      if (request.signal) {
-        abortListener = () => {
-          this.#notify("session/cancel", { sessionId });
-          if (promptRequestId !== undefined) {
-            this.#pending.delete(promptRequestId);
-          }
-          reject(new AgentQueryError("Agent query aborted."));
-        };
-        request.signal.addEventListener("abort", abortListener, { once: true });
-      }
-    });
-
     try {
-      promptRequestId = this.#nextId;
-      const promptPromise = this.#request(
-        "session/prompt",
-        {
-          sessionId,
-          prompt: [{ type: "text", text: fullPrompt }],
-        },
-        timeoutMs,
-      );
-
       let promptResult: unknown;
-      if (request.signal) {
-        promptResult = await Promise.race([promptPromise, abortPromise]);
-      } else {
-        promptResult = await promptPromise;
+      try {
+        promptResult = await this.#request(
+          "session/prompt",
+          {
+            sessionId,
+            prompt: [{ type: "text", text: fullPrompt }],
+          },
+          {
+            timeoutMs: this.#options.timeoutMs ?? (request.signal === undefined ? DEFAULT_ACP_TIMEOUT_MS : undefined),
+            signal: request.signal,
+          },
+        );
+      } catch (error) {
+        // The turn failed or was given up on (`query` ends the agent then). Either way the
+        // session is not one to prompt in again.
+        if (!(error instanceof AcpNoAnswerError) && this.#activeSessionId === sessionId) this.#activeSessionId = undefined;
+        throw error;
       }
 
       this.#queriesExecuted += 1;
@@ -431,12 +439,6 @@ export class AcpAgentClient implements AgentClient {
         ...(diagnostics ? { diagnostics } : {}),
       };
     } finally {
-      if (promptRequestId !== undefined && this.#pending.has(promptRequestId)) {
-        this.#pending.delete(promptRequestId);
-      }
-      if (abortListener && request.signal) {
-        request.signal.removeEventListener("abort", abortListener);
-      }
       this.#removeSessionListener(sessionId, onUpdate);
     }
   }
@@ -459,6 +461,7 @@ export class AcpAgentClient implements AgentClient {
       }
       this.#bridge = undefined;
     }
+    await Promise.all(this.#closing);
 
     if (this.#scratchDirCreated && this.#scratchDir) {
       try {
@@ -544,7 +547,7 @@ export class AcpAgentClient implements AgentClient {
 
       const stderrCapture = { text: "" };
       child.stderr?.on("data", (chunk: Buffer) => {
-        stderrCapture.text += chunk.toString("utf8");
+        stderrCapture.text = (stderrCapture.text + chunk.toString("utf8")).slice(-MAX_STDERR_CHARACTERS);
       });
 
       const lineReader = new Utf8LineReader((rawLine) => {
@@ -552,55 +555,73 @@ export class AcpAgentClient implements AgentClient {
         if (line.length === 0) return;
         try {
           const parsed = JSON.parse(line);
-          this.#handleMessage(parsed);
+          // An agent told to stop can keep talking for a moment. Its words are not the
+          // answer to what its replacement was asked.
+          if (this.#bridge === bridge) this.#handleMessage(parsed);
         } catch {
           // ignore invalid json from stdout
         }
       });
 
       child.stdout?.on("data", (chunk: Buffer) => lineReader.push(chunk));
+      // An agent that dies while a prompt is being written to it fails that write with EPIPE.
+      // Unhandled, that ends this whole process, transcript capture included; "close" below
+      // is what reports the death.
+      child.stdin?.on("error", () => {});
 
       child.once("error", (err) => {
         const msg = stderrCapture.text.trim()
           ? `${err.message} (stderr: ${stderrCapture.text.trim()})`
           : err.message;
-        this.#handleBridgeError(new AgentQueryError(`ACP agent child process error: ${msg}`));
+        this.#handleBridgeError(bridge, new AgentQueryError(`ACP agent child process error: ${msg}`));
       });
 
-      child.once("close", (code) => {
+      const died = (code: number | null) => {
         if (!this.#disposePromise) {
           const stderrMsg = stderrCapture.text.trim() ? ` (stderr: ${stderrCapture.text.trim()})` : "";
           this.#handleBridgeError(
+            bridge,
             new AgentQueryError(`ACP agent child process closed unexpectedly with code ${code}${stderrMsg}`),
           );
         }
-      });
+      };
+      child.once("close", died);
+      // "close" waits for the pipes too, which a program the agent started can hold open long
+      // after the agent itself is gone.
+      child.once("exit", (code) => setTimeout(() => died(code), EXIT_DRAIN_MS).unref());
 
-      this.#bridge = {
+      const bridge: AcpTransportBridge = {
         write: (msg: Record<string, unknown>) => {
           if (child.stdin?.writable) {
             child.stdin.write(`${JSON.stringify(msg)}\n`);
           }
         },
-        close: () => {
+        close: async () => {
           try {
             child.stdin?.end();
-          } catch {
-            // swallowed
-          }
-          if (child.exitCode === null && child.signalCode === null) {
-            try {
+            if (child.exitCode === null && child.signalCode === null) {
+              const exited = new Promise<unknown>((resolveExit) => { child.once("exit", resolveExit); child.once("close", resolveExit); });
               if (process.platform === "win32" && child.pid) {
                 spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
               } else {
                 child.kill();
               }
-            } catch {
-              // swallowed
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([exited, new Promise<void>((resolveTimer) => { timer = setTimeout(resolveTimer, KILL_GRACE_MS); })]);
+              clearTimeout(timer);
+              if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
             }
+            // A program the agent started can hold these open after it. This process isn't
+            // kept waiting for that: a capture ends when its meeting does.
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            child.unref();
+          } catch {
+            // swallowed
           }
         },
       };
+      this.#bridge = bridge;
     } else {
       const url = transport.url;
       let stream: Stream;
@@ -637,10 +658,11 @@ export class AcpAgentClient implements AgentClient {
           while (!closed) {
             const { done, value } = await reader.read();
             if (done) break;
-            this.#handleMessage(value);
+            if (this.#bridge === bridge) this.#handleMessage(value);
           }
+          if (!closed) this.#handleBridgeError(bridge, new AgentQueryError("ACP agent closed the connection."));
         } catch (err) {
-          if (!closed) this.#handleBridgeError(err);
+          if (!closed) this.#handleBridgeError(bridge, err);
         }
       })();
 
@@ -650,29 +672,40 @@ export class AcpAgentClient implements AgentClient {
 
   async #request(
     method: string,
-    params: Record<string, unknown> = {},
-    timeoutMs?: number,
+    params: Record<string, unknown>,
+    { timeoutMs, signal }: Readonly<{ timeoutMs: number | undefined; signal: AbortSignal | undefined }>,
   ): Promise<unknown> {
     if (!this.#bridge) {
       throw new AgentQueryError("ACP transport is not connected.");
     }
+    if (signal?.aborted === true) throw new AgentQueryError("Agent query aborted.");
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const settle = () => {
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.#pending.delete(id);
+      };
+      const onAbort = () => {
+        settle();
+        reject(new AcpNoAnswerError("Agent query aborted."));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       if (timeoutMs !== undefined && timeoutMs > 0) {
         timer = setTimeout(() => {
-          this.#pending.delete(id);
-          reject(new AgentQueryError(`ACP request '${method}' timed out after ${timeoutMs}ms.`));
+          settle();
+          reject(new AcpNoAnswerError(`ACP request '${method}' timed out after ${timeoutMs}ms.`));
         }, timeoutMs);
       }
 
       this.#pending.set(id, {
         resolve: (val) => {
-          if (timer) clearTimeout(timer);
+          settle();
           resolve(val);
         },
         reject: (err) => {
-          if (timer) clearTimeout(timer);
+          settle();
           reject(err);
         },
       });
@@ -681,30 +714,62 @@ export class AcpAgentClient implements AgentClient {
         const result = this.#bridge!.write({ jsonrpc: "2.0", id, method, params });
         if (result instanceof Promise) {
           result.catch((err) => {
-            if (timer) clearTimeout(timer);
-            this.#pending.delete(id);
+            settle();
             reject(err);
           });
         }
       } catch (error) {
-        if (timer) clearTimeout(timer);
-        this.#pending.delete(id);
+        settle();
         reject(error);
       }
     });
   }
 
   #notify(method: string, params: Record<string, unknown> = {}): void {
-    if (!this.#bridge) return;
+    this.#send({ method, params });
+  }
+
+  /** Best effort: nothing waits on a notification or a reply. */
+  #send(message: Record<string, unknown>): void {
     try {
-      this.#bridge.write({ jsonrpc: "2.0", method, params });
+      const result = this.#bridge?.write({ jsonrpc: "2.0", ...message });
+      if (result instanceof Promise) result.catch(() => {});
     } catch {
-      // Deliberately swallowed for notifications
+      // Deliberately swallowed
     }
+  }
+
+  /**
+   * The agent's own requests. Left unanswered, its turn never ends. A tool asking for
+   * permission is refused, not cancelled, when it offers that, so the turn goes on without
+   * the tool: this agent reads untrusted transcript text and is only asked for notes.
+   */
+  #answer(id: number | string, method: string, params: unknown): void {
+    if (method !== "session/request_permission") {
+      this.#send({ id, error: { code: -32601, message: `Method not found: ${method}` } });
+      return;
+    }
+    const options = isRecord(params) && Array.isArray(params.options) ? params.options.filter(isRecord) : [];
+    const refusal = options.find((option) => option.kind === "reject_once") ?? options.find((option) => option.kind === "reject_always");
+    this.#send({
+      id,
+      result: {
+        outcome: typeof refusal?.optionId === "string"
+          ? { outcome: "selected", optionId: refusal.optionId }
+          : { outcome: "cancelled" },
+      },
+    });
   }
 
   #handleMessage(msg: unknown): void {
     if (!isRecord(msg)) return;
+
+    // Before the id is looked up: both sides number their own requests, so the agent's
+    // request 3 is not the answer to ours.
+    if (typeof msg.method === "string" && (typeof msg.id === "number" || typeof msg.id === "string")) {
+      this.#answer(msg.id, msg.method, msg.params);
+      return;
+    }
 
     if ("id" in msg && (typeof msg.id === "number" || typeof msg.id === "string")) {
       const waiter = this.#pending.get(msg.id);
@@ -740,7 +805,14 @@ export class AcpAgentClient implements AgentClient {
     }
   }
 
-  #handleBridgeError(error: unknown): void {
+  /** Fails what was waiting and forgets the connection, so the next query starts a new one. */
+  #handleBridgeError(bridge: AcpTransportBridge, error: unknown): void {
+    // "error" and "close" both fire for one death, and the second may arrive after a new
+    // agent is already running.
+    if (this.#bridge !== bridge) return;
+    this.#bridge = undefined;
+    this.#initialized = false;
+    this.#activeSessionId = undefined;
     const queryError =
       error instanceof AgentQueryError
         ? error

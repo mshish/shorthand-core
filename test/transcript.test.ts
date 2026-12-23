@@ -90,6 +90,43 @@ describe("TranscriptStore", () => {
     expect(enhancementDelta(update!)).not.toContain("Hello world, this is a long first chunk");
   });
 
+  /** What the note taker is sent for the final, after these partials. */
+  const sentWithFinal = (partials: ReadonlyArray<readonly ["me" | "them", string]>, text: string, speaker?: "me" | "them"): string => {
+    const store = new TranscriptStore();
+    store.ingest(0, begin(1));
+    partials.forEach(([lane, committed], index) => store.ingest(0, partial(1, lane, committed, index + 1)));
+    return enhancementDelta(store.ingest(0, { t: "final", session: 1, text, session_elapsed_ms: 900, ...(speaker === undefined ? {} : { speaker }) })!);
+  };
+  const numbered = (count: number, line: (index: number) => string) => Array.from({ length: count }, (_, index) => line(index));
+
+  test("a decision heard only in the final is sent, however much tidying shortened the rest", () => {
+    const raw = numbered(30, (index) => `Um, uh, point ${index} is fine.`).join(" ");
+    const tidied = numbered(30, (index) => `Point ${index} is fine.`).join(" ");
+    const sent = sentWithFinal([["me", raw]], `${tidied} Decision: we cancel the March launch.`, "me");
+    expect(sent).toEndWith("] Decision: we cancel the March launch.");
+  });
+
+  test("a two-speaker final sends only the turns the partials did not", () => {
+    const me = numbered(40, (index) => `Question ${index} about the rollout.`);
+    const them = numbered(40, (index) => `Answer ${index} is yes.`);
+    const partials = me.flatMap((_, index) => [["me", me.slice(0, index + 1).join(" ")], ["them", them.slice(0, index + 1).join(" ")]] as const);
+    const turns = me.flatMap((line, index) => [`Me: ${line}`, `Them: ${them[index]}`]);
+    expect(sentWithFinal(partials, turns.join("\n"))).toBe("");
+    expect(sentWithFinal(partials, [...turns, "Me: Okay.", "Them: Answer 39 is yes. Dana owns it: refunds."].join("\n")))
+      .toEndWith("] Me: Okay.\nThem: Dana owns it: refunds.");
+  });
+
+  test("finds its place in a language written without spaces, even when the final changes script", () => {
+    const said = "我们今天讨论预算和下一个季度的计划";
+    expect(sentWithFinal([["me", said]], `${said}。然后发布。`, "me")).toEndWith("] 然后发布。");
+    // Simplified partials, Traditional final.
+    expect(sentWithFinal([["me", said]], "我們今天討論預算和下一個季度的計劃。然後發布。", "me")).not.toContain("今天");
+  });
+
+  test("a final with nothing in common with the partials is sent whole", () => {
+    expect(sentWithFinal([["me", "static noise here only"]], "The real words that were said.", "me")).toEndWith("] The real words that were said.");
+  });
+
   test("late lane interleaving emits only that lane delta and never re-sends later commits", () => {
     const store = new TranscriptStore();
     store.ingest(0, begin(12));

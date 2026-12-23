@@ -257,11 +257,81 @@ export function enhancementDelta(update: TranscriptUpdate): string {
     return `[correction to earlier ${update.speaker} transcript] ${update.delta}`;
   }
   if (update.action === "replace-session" && update.snapshot.final !== undefined) {
-    const previouslyCommitted = update.snapshot.commits.reduce((total, commit) => total + commit.text.length, 0);
-    const newTail = update.snapshot.final.text.slice(Math.min(previouslyCommitted, update.snapshot.final.text.length));
+    const newTail = unsentTail(update.snapshot.final, update.snapshot.speakers);
     if (newTail.length === 0) return "";
     const speaker = update.snapshot.final.speaker ?? "merged speakers";
     return `[final correction for session ${update.snapshot.session}, already-sent prefix omitted, ${speaker}] ${newTail}`;
   }
   return "";
+}
+
+/** How many words in a row have to match before a place in the final counts as already sent. */
+const ANCHOR_WORDS = 4;
+
+/**
+ * What the final says that the partials had not already sent. The two are not the same text:
+ * the app tidies the final (filler words, punctuation, casing) and labels each turn when there
+ * are two speakers. So the place is found by matching words; counting characters cuts mid-word,
+ * and drops the last thing said when tidying made the final shorter.
+ */
+function unsentTail(final: Readonly<{ text: string; speaker?: Speaker }>, sent: readonly SpeakerTranscript[]): string {
+  const lanes = sent.map((lane) => words(lane.text)).filter((lane) => lane.length > 0);
+  if (lanes.length === 0) return final.text;
+  if (final.speaker !== undefined || lanes.length === 1) {
+    // One speaker: the final carries on from wherever it matches the latest words sent.
+    const runs = new Map(lanes.flat().map((_, start, all) => [runAt(all, start), start]));
+    return tailAfter(final.text, (run) => runs.get(run));
+  }
+  // The labels are translated, so nothing here knows which speaker a turn belongs to: a turn
+  // was sent if either speaker's partials have it. Anything after its last words sent is new.
+  const runs = new Set(lanes.flatMap((lane) => lane.map((_, start) => runAt(lane, start))));
+  return final.text
+    .split("\n")
+    .map((turn) => {
+      const label = /^[^:]{1,40}: /.exec(turn)?.[0] ?? "";
+      const said = turn.slice(label.length);
+      const isShort = words(said).length < ANCHOR_WORDS;
+      const tail = isShort
+        ? (lanes.some((lane) => includesRun(lane, words(said))) ? "" : said)
+        : tailAfter(said, (run, start) => (runs.has(run) ? start : undefined));
+      return tail.length === 0 ? "" : label + tail;
+    })
+    .filter((turn) => turn.length > 0)
+    .join("\n");
+}
+
+type Word = Readonly<{ key: string; end: number }>;
+
+/** Scripts written without spaces count one character as a word, so a match can start inside a sentence. */
+const UNSPACED = String.raw`\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}`;
+const WORD = new RegExp(`[${UNSPACED}]|(?:(?![${UNSPACED}])[\\p{L}\\p{N}\\p{M}])+`, "gu");
+
+function words(text: string): readonly Word[] {
+  return [...text.matchAll(WORD)].map((match) => ({ key: match[0].toLowerCase(), end: match.index + match[0].length }));
+}
+
+/**
+ * `text` after the run of words that `rank` puts furthest along, or all of it when `rank`
+ * knows none of its runs.
+ */
+function tailAfter(text: string, rank: (run: string, start: number) => number | undefined): string {
+  const list = words(text);
+  let furthest = -1;
+  let next = 0;
+  for (let start = 0; start + ANCHOR_WORDS <= list.length; start += 1) {
+    const place = rank(runAt(list, start), start);
+    if (place === undefined || place < furthest) continue;
+    furthest = place;
+    next = start + ANCHOR_WORDS;
+  }
+  if (next === 0) return text;
+  return next === list.length ? "" : text.slice(list[next - 1]!.end).replace(/^[^\p{L}\p{N}]+/u, "");
+}
+
+function runAt(list: readonly Word[], start: number): string {
+  return list.slice(start, start + ANCHOR_WORDS).map((word) => word.key).join(" ");
+}
+
+function includesRun(list: readonly Word[], run: readonly Word[]): boolean {
+  return list.some((_, start) => run.every((word, offset) => list[start + offset]?.key === word.key));
 }

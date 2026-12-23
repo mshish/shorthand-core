@@ -1,7 +1,7 @@
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { access, chmod, lstat, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdtemp, open, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { AI_BLOCK_END, AI_BLOCK_START, detectLineEnding, locateAiBlock, transcriptWikilink, type MarkerErrorCode, type Section } from "../src/note/markers.js";
 import { ensureNoteScaffold, linkTranscriptFrontmatter, readCurrentBlock, writeSections } from "../src/note/writer.js";
@@ -134,6 +134,31 @@ describe("BlockWriter ownership and concurrency", () => {
     await utimes(lock, minuteAgo, minuteAgo);
     expect((await writeSections(path, updatedSections, observed.value.hash)).status).toBe("written");
     await expect(access(lock)).rejects.toThrow();
+  });
+
+  test("clearing an old lock never takes the one another writer just put in its place", async () => {
+    const path = await scratchNote(`${AI_BLOCK_START}\nold\n${AI_BLOCK_END}`);
+    const lock = join(dirname(path), ".note.md.shorthand-notes.lock");
+    const observed = await readCurrentBlock(path);
+    if (!observed.ok) throw new Error(observed.error.message);
+    await writeFile(lock, "");
+    const minuteAgo = new Date(Date.now() - 60_000);
+    await utimes(lock, minuteAgo, minuteAgo);
+    let raced = false;
+    // The other writer clears the old lock and takes a new one just after this one saw it was old.
+    const racingOpen = (async (...args: Parameters<typeof open>) => {
+      if (String(args[0]).endsWith(".clearing") && !raced) {
+        raced = true;
+        await rm(lock);
+        await writeFile(lock, "");
+      }
+      return open(...args);
+    }) as typeof open;
+    expect(await writeSections(path, updatedSections, observed.value.hash, { maxOutsideEditRetries: 1, fileSystem: { open: racingOpen } }))
+      .toEqual({ status: "retry", reason: "writer-busy" });
+    expect(raced).toBe(true);
+    await access(lock);
+    expect(await readFile(path, "utf8")).toContain("old");
   });
 
   test.skipIf(process.platform === "win32")("a note that is a link stays one, and the file it points to is updated", async () => {

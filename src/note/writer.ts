@@ -316,8 +316,7 @@ async function acquireLock(
       return { ok: true, path: lockPath };
     } catch (error) {
       if (errno(error) !== "EEXIST") return { ok: false, error: fileError(path, "write-failed", error) };
-      if (!mayClear || !(await isAbandoned(lockPath, fileSystem))) return { ok: false, error: "busy" };
-      await releaseLock(lockPath, fileSystem);
+      if (!mayClear || !(await clearAbandoned(lockPath, fileSystem))) return { ok: false, error: "busy" };
     }
   }
   return { ok: false, error: "busy" };
@@ -325,9 +324,31 @@ async function acquireLock(
 
 /**
  * A write holds the lock for a second or two at most, so an old one was left by a process that
- * was killed mid-write, and nothing else would ever remove it. Should two writers clear it at
- * once, `verifyAndRename` still refuses to write over the other's change.
+ * was killed mid-write, and nothing else would ever remove it.
+ *
+ * Clearing has a lock of its own. Two writers can both find the note's lock old, and without
+ * it the second would remove the one the first had just taken. With it, whoever clears looks
+ * again first, and an old lock found then cannot change hands before it is removed.
  */
+async function clearAbandoned(lockPath: string, fileSystem: WriterFileSystem): Promise<boolean> {
+  if (!(await isAbandoned(lockPath, fileSystem))) return false;
+  const clearing = `${lockPath}.clearing`;
+  try {
+    await (await fileSystem.open(clearing, "wx")).close();
+  } catch {
+    // Someone else is clearing it, or was killed while they did.
+    if (await isAbandoned(clearing, fileSystem)) await releaseLock(clearing, fileSystem);
+    return false;
+  }
+  try {
+    if (!(await isAbandoned(lockPath, fileSystem))) return false;
+    await releaseLock(lockPath, fileSystem);
+    return true;
+  } finally {
+    await releaseLock(clearing, fileSystem);
+  }
+}
+
 async function isAbandoned(lockPath: string, fileSystem: WriterFileSystem): Promise<boolean> {
   try {
     return Date.now() - (await fileSystem.stat(lockPath)).mtimeMs > ABANDONED_LOCK_MS;

@@ -67,14 +67,19 @@ export async function writeTab(options: TabWriteOptions): Promise<TabWriteResult
     const delayMs = Math.max(FILL_RETRY_DELAYS_MS[retry] ?? Infinity, filled.error.retryAfterMs ?? 0);
     if (delayMs > MAX_FILL_RETRY_WAIT_MS || !isTransientDocsError(filled.error)) return filled;
     await new Promise((resolve) => setTimeout(resolve, delayMs));
-    if (options.superseded?.()) return filled;
   }
 }
 
 /** The second batch: finds the empty tables the first one inserted and fills their cells. */
 async function fillTables(options: TabWriteOptions, revision: string | undefined): Promise<TabWriteResult> {
   const { api, documentId, tabId, rendered } = options;
+  const superseded: TabWriteResult = {
+    ok: false, error: { httpStatus: 409, message: `Tab ${tabId} is being rewritten with newer notes` }, rejected: false,
+  };
+  if (options.superseded?.()) return superseded;
   const read = await api.getDocument(documentId);
+  // Again after the read: the tables it found may be the newer rewrite's.
+  if (options.superseded?.()) return superseded;
   if (!read.ok) return { ok: false, error: read.error, rejected: false };
   const tab = findTab(read.value.tabs, tabId);
   if (tab === undefined) {

@@ -72,11 +72,11 @@ describe("a Google Docs capture on a bad connection", () => {
 describe("notes with a table, written over a connection that loses answers", () => {
   const table = (owner: string) => ({ heading: "Owners", markdown: `| Owner | Task |\n| --- | --- |\n| ${owner} | Deck |` });
 
-  /** `before` drops a request on its way there; `after` lets Docs do it and drops the answer. */
+  /** `before` drops a request on its way there; `after` lets Docs do it and drops the answer; `hold` delays the answer. */
   function lossy() {
     const fake = new FakeDocs();
     const real = fake.resource() as unknown as { documents: Record<"get" | "batchUpdate", (...args: unknown[]) => Promise<unknown>> };
-    const lose: { before?: (batch: number) => boolean; after?: (batch: number) => boolean } = {};
+    const lose: { before?: (batch: number) => boolean; after?: (batch: number) => boolean; hold?: (batch: number) => Promise<void> | undefined; edit?: (args: unknown[]) => void } = {};
     const lost = () => Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
     let batch = -1;
     const resource = {
@@ -86,7 +86,9 @@ describe("notes with a table, written over a connection that loses answers", () 
           batch += 1;
           const now = batch;
           if (lose.before?.(now)) throw lost();
+          lose.edit?.(args);
           const result = await real.documents.batchUpdate(...args);
+          await lose.hold?.(now);
           if (lose.after?.(now)) throw lost();
           return result;
         },
@@ -119,6 +121,21 @@ describe("notes with a table, written over a connection that loses answers", () 
     expect(fake.tables()).toEqual([[["Owner", "Task"], ["Mike", "Deck"]]]);
   });
 
+  test("does not take blank tables for the notes while the insert is still unanswered", async () => {
+    const { fake, sink, lose, nextBatch } = lossy();
+    await sink.begin();
+    const insert = nextBatch();
+    let answer = () => {};
+    lose.hold = (batch) => (batch === insert ? new Promise<void>((resolve) => { answer = resolve; }) : undefined);
+    const left = sink.write([table("Mike")], fake.revisionId);
+    while (fake.tables().length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+    // What a forced stop does: it gives up on the write and closes the notes.
+    await sink.finish("stopped");
+    answer();
+    await left;
+    expect(fake.tables()).toEqual([[["Owner", "Task"], ["Mike", "Deck"]]]);
+  });
+
   test("shows what a person typed once the tables are filled", async () => {
     const { fake, sink, lose, shown } = lossy();
     lose.after = (batch) => batch === 1;
@@ -128,6 +145,23 @@ describe("notes with a table, written over a connection that loses answers", () 
     const inTab = fake.body.find((element) => element.kind === "t") as unknown as { rows: { content: { units: unknown[] }[] }[][] };
     inTab.rows[1]![0]!.content[0]!.units.splice(0, 4, ..."Anna".split("").map((ch) => ({ ch, style: {} })));
     expect((await shown()).sections[0]!.markdown).toContain("Anna");
+  });
+
+  test("an insert answered late does not lead to filling the next pass's tables", async () => {
+    const { fake, sink, lose } = lossy();
+    const answers: (() => void)[] = [];
+    // Docs merges an edit made against a recent revision rather than refusing it, as the fake would.
+    lose.edit = (args) => { delete (args[0] as { requestBody: { writeControl?: unknown } }).requestBody.writeControl; };
+    lose.hold = (batch) => (batch < 2 ? new Promise<void>((resolve) => { answers[batch] = resolve; }) : undefined);
+    const left = sink.write([table("old")], fake.revisionId);
+    while (answers[0] === undefined) await new Promise((resolve) => setTimeout(resolve, 5));
+    const newer = sink.write([table("new")], fake.revisionId);
+    while (answers[1] === undefined) await new Promise((resolve) => setTimeout(resolve, 5));
+    answers[0]!();
+    await left;
+    answers[1]!();
+    expect(await newer).toMatchObject({ status: "written" });
+    expect(fake.tables()).toEqual([[["Owner", "Task"], ["new", "Deck"]]]);
   });
 
   test("a write left behind by a timed-out pass does not touch the next pass's notes", async () => {

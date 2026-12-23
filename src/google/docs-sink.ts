@@ -185,7 +185,10 @@ export class GoogleDocsNoteSink implements NoteSink {
     const write = ++this.#writes;
     const superseded = () => write !== this.#writes;
     const rendered = renderSections(sections, this.#preamble());
-    const before = rendered.tables.length === 0 ? [] : [sections, ...this.#unfinished];
+    const before = this.#unfinished;
+    // Set before anything is sent. The insert can be in the tab long before its answer is
+    // here, and a capture that is told to stop, or a pass that starts, does not wait for it.
+    if (rendered.tables.length > 0) this.#unfinished = [sections, ...before];
     let tablesInserted = false;
     const result = await writeTab({
       api: this.#api,
@@ -197,15 +200,14 @@ export class GoogleDocsNoteSink implements NoteSink {
       superseded,
       onTablesInserted: () => {
         tablesInserted = true;
-        // Set now, not when filling fails: a pass that runs out of time stops waiting for
-        // this write, and the next one can read the tab while its tables are still blank.
         if (!superseded()) this.#unfinished = [sections];
       },
     });
     if (superseded()) return result;
     if (result.ok) this.#unfinished = [];
-    // No answer to the first batch: it may have gone in all the same.
-    else if (!tablesInserted && before.length > 0 && isTransientDocsError(result.error)) this.#unfinished = before;
+    // Docs turned the first batch down, so the tab still holds what it did. With no answer
+    // it may have gone in all the same.
+    else if (!tablesInserted && !isTransientDocsError(result.error)) this.#unfinished = before;
     return result;
   }
 

@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { UserRefreshClient } from "google-auth-library";
 import { shorthandConfigDirectory } from "../config.js";
+import { GOOGLE_REQUEST_TIMEOUT_MS } from "./docs-client.js";
 import { tokenError, type TokenProvider, type TokenResult } from "../auth/token-provider.js";
 
 /**
@@ -151,6 +152,13 @@ export class FileTokenProvider implements TokenProvider {
       if (code === "invalid_grant" || message === "invalid_grant") {
         return { ok: false, error: tokenError("revoked", "Google revoked this credential; reconnect your Google account, then retry.") };
       }
+      // Google answered and said no to the credential itself, for instance `invalid_client`
+      // when the OAuth client was deleted. Called `transport` it would look like a network
+      // that may come back, and the capture would keep waiting for it.
+      const status = (error as { response?: { status?: number } }).response?.status;
+      if (status === 400 || status === 401 || message === "invalid_client" || message === "unauthorized_client") {
+        return { ok: false, error: tokenError("not-authorized", `Google did not accept this credential (${message}); reconnect your Google account, then retry.`) };
+      }
       return { ok: false, error: tokenError("transport", message) };
     }
   }
@@ -204,7 +212,13 @@ function sameCredentialIdentity(a: GoogleCredentials, b: GoogleCredentials): boo
  */
 export function defaultRefresher(
   createClient: (credentials: GoogleCredentials) => RefreshableClient =
-    (credentials) => UserRefreshClient.fromJSON(credentials),
+    (credentials) => {
+      const client = UserRefreshClient.fromJSON(credentials);
+      // Same reason as the Docs client's own requests: the token is refreshed mid-meeting,
+      // and a refresh that never answers would hold up every request waiting on it.
+      client.transporter.defaults = { ...client.transporter.defaults, timeout: GOOGLE_REQUEST_TIMEOUT_MS };
+      return client;
+    },
 ): (credentials: GoogleCredentials) => Promise<TokenResult> {
   let client: RefreshableClient | undefined;
   let builtFrom: GoogleCredentials | undefined;

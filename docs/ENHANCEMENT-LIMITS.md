@@ -33,7 +33,7 @@ The state machine rejects requests from `running`, `expired`, or
 | `disabledForReadFailures` state | after 3 failures | same | — | Repeated calls against a note that cannot be read. Never resets for the rest of the session |
 | `maxDurationMs` | 4h | 4h, `HANDY_NOTES_MAX_DURATION_MS` | — | A capture left running overnight still calling the model |
 | `minNewChars` | 600 | **90** | ~28s | A pass with nothing new to say |
-| `minIntervalMs` | 60_000 | **25_000** | — | Passes firing back-to-back. This is the real rate bound — even a failing pass respects it |
+| `minIntervalMs` | 60_000 | **25_000** | — | Passes firing back-to-back. This is the real rate bound — even a failing pass respects it. After a `busy` result with a longer `retryAfterMs`, that wait applies instead. From the second `busy` *write* in a row the wait also doubles each time, up to `MAX_BUSY_WRITE_BACKOFF_MS` (300_000, `src/agent/runner.ts`), because each one has already paid for a model call |
 | empty `link` transcript | declines unless waived | same | — | A paid `link` pass that re-sends a note core has already summarised. Checked in `#runPass` after `sink.read()`, not by a machine guard, because it needs the note's current sections |
 
 `enhanceNow()` skips the two threshold gates and honours the other four. That is what the
@@ -64,7 +64,7 @@ a timed-out pass never *starts* a write; a write that began before the deadline 
 
 ## What happens to the transcript when a pass doesn't land
 
-Failures retain the delta until `maxRequeuesPerDelta` is exceeded. One conclusion boundary
+Failures other than `busy` retain the delta until `maxRequeuesPerDelta` is exceeded. One conclusion boundary
 decides retention first, then mutates context, emits one terminal status, and constructs the
 outcome, so a dropped delta cannot be reported as re-queued.
 
@@ -75,7 +75,7 @@ outcome, so a dropped delta cannot be reported as re-queued.
 | `in-flight` | a pass is already running | `declined` with reason `in-flight`, episode-deduplicated | — |
 | `timed-out` | whole pass exceeded `timeoutMs`; invoked query aborted | `timed-out` | `maxRequeuesPerDelta` |
 | `requeued` (`stale`) | the AI block changed while the pass ran | `requeued` | `maxRequeuesPerDelta` |
-| `requeued` (`busy`) | note locked, or a `429`; carries `retryAfterMs` | `requeued` | `maxRequeuesPerDelta` |
+| `requeued` (`busy`) | note locked, a `429`, or the network down; may carry `retryAfterMs` | `requeued` | nothing (docs/CONTRACT.md §2.2); only `maxRequeuedCharacters` bounds it, by dropping the oldest transcript |
 | `skipped` | invalid output, or the agent errored | `skipped` | `maxRequeuesPerDelta` |
 | `failed` | read or write error, or the delta was dropped | `error`, or `disabled-for-read-failures` at the kill switch | `maxRequeuesPerDelta`, and read errors toward `maxConsecutiveReadFailures` |
 | `expired` | past `maxDurationMs` | `expired`, once | — |
@@ -121,6 +121,8 @@ the app request timeout, which is the app's.
 | Value | Default | Governs |
 | --- | --- | --- |
 | `reconnect.maxAttempts` / `backoffMs` | 4, `[250, 500, 1000, 2000]` | Reconnecting to the Shorthand stream |
+| `GOOGLE_REQUEST_TIMEOUT_MS` | 30_000 | One Google Docs edit or token request (`src/google/docs-client.ts`) |
+| `GOOGLE_READ_TIMEOUT_MS` | 60_000 | Reading a Google Doc, the whole download included. A read that gets no answer is tried once more, so it can take about twice this |
 | `drainTimeoutMs` | 10_000 | Waiting for the follow-stream child on a graceful stop |
 | `shutdownTimeoutMs` | 12_000 | Whole-process shutdown before force-stopping the follow-stream child. Not the bound on a stuck enhancement pass — see `enhancement.shutdownGraceMs` in the "Bounds while a pass runs" table above. |
 | `sidecarFlushIntervalMs` | 250 | Transcript sidecar write batching |

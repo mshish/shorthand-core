@@ -17,9 +17,10 @@ import type { Section } from "./markers.js";
  * - `invalid-target` — the target is not in a shape this sink can own
  *   (missing/duplicated ownership boundary, unexpected document structure).
  * - `invalid-content` — the stored or supplied sections cannot be represented.
- * - `busy` — transiently unavailable (lock contention, `429`); the same call may
+ * - `busy` — transiently unavailable (lock contention, `429`, no network); the same call may
  *   be retried. Core must never count this toward a permanent-failure limit.
- * - `transport` — an I/O or network failure while talking to the target.
+ * - `transport` — an I/O failure, or an answer core cannot use, that a retry won't fix. A
+ *   network that is down is `busy`.
  */
 export type SinkErrorCode =
   | "not-found"

@@ -191,7 +191,7 @@ pass's read and its write straddle a tick. The suite pins this explicitly.
 | `written` | The sections were stored. `revision` is the new revision. | Records the pass as successful and adopts the returned revision. |
 | `unchanged` | The sections already matched; nothing was stored. `revision` is the current (unmoved) revision. | Treated as a completed pass that wrote nothing. |
 | `stale` | `expectedRevision` is superseded. **Nothing was written.** | Discards the agent's result and re-queues. Never a failure; never counted as a permanent failure. |
-| `busy` | Transiently unavailable. **Nothing was written.** The *same* call may be retried. | Re-queues, honouring `retryAfterMs` if given. Must never count toward a permanent-failure limit. |
+| `busy` | Transiently unavailable. Nothing was written, as far as the sink knows: when a request got no answer it may have gone through all the same, and the sink must then still `read` back the right notes. The *same* call may be retried. | Re-queues, honouring `retryAfterMs` if given. Must never count toward a permanent-failure limit. |
 | `error` | A real failure. **Nothing partial was written.** | Surfaces `error.message`; the pass fails. |
 
 Two rules bind the sink here:
@@ -307,7 +307,8 @@ the seam is real. This is the whole translation layer:
 | `404 Not Found` | `{ status: "error", error: sinkError("not-found", …) }` | `not-found` |
 | `2xx`, body unchanged | `{ status: "unchanged", revision }` | — |
 | `2xx`, body stored | `{ status: "written", revision }` | — |
-| `5xx`, timeouts, socket errors | `transport` | `transport` |
+| `408`, `5xx`, timeouts, socket errors | `{ status: "busy" }` | `busySinkError(msg)` |
+| An answer core cannot use (no revision, unparseable body) | `transport` | `transport` |
 | Response shape core cannot own (missing block, duplicated region) | `invalid-target` | `invalid-target` |
 | Sections that cannot be represented as blocks | `invalid-content` | — |
 
@@ -315,8 +316,9 @@ Notes that are easy to get wrong:
 
 - **`Retry-After` is seconds; `retryAfterMs` is milliseconds.** Multiply. It must be positive
   when present — the conformance suite checks.
-- **`503` with `Retry-After` is `busy`, not `transport`.** The distinction is whether core
-  should re-queue cheaply or treat the pass as failed.
+- **A network that is down is `busy`, not `transport`.** The distinction is whether core
+  should re-queue cheaply or treat the pass as failed, and three failed reads in a row turn
+  notes off for the rest of the capture. A Wi-Fi drop of about a minute reaches that.
 - **Do not map `429` to `error` with code `busy`** on the *write* path. Return
   `{ status: "busy" }`. The `busy` error *code* is for the read path, where there is no
   status union to carry it.

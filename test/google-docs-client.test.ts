@@ -297,7 +297,7 @@ describe("GoogleApiDocsClient", () => {
     const result = await client.addDocumentTab("doc1", "Meeting");
     expect(result).toEqual({
       ok: false,
-      error: { httpStatus: 0, message: "Docs API response carried no tabId for the new tab", cause: expect.anything() },
+      error: { httpStatus: 0, message: "Docs API response carried no tabId for the new tab", cause: expect.anything(), malformed: true },
     });
   });
 

@@ -1,6 +1,6 @@
 import { CALLOUT_FILLS, renderSections, type CalloutType, type RenderedSections, type RgbColor } from "./renderer.js";
-import { findTab, writeTab, type TabWriteResult } from "./tab-writer.js";
-import type { DocsApiError, DocsBlock, DocsParagraph, DocsTab, DocsTable, GoogleDocsApi } from "./docs-client.js";
+import { findTab, isBlankCell, tablesOf, type TabWriteResult, writeTab } from "./tab-writer.js";
+import { isTransientDocsError, type DocsApiError, type DocsBlock, type DocsParagraph, type DocsTab, type DocsTable, type GoogleDocsApi } from "./docs-client.js";
 import type { Section } from "../note/markers.js";
 import { captureStatusLines, isoDate, weekdayDate, type CaptureStatus } from "../note/capture-status.js";
 import {
@@ -66,6 +66,14 @@ export class GoogleDocsNoteSink implements NoteSink {
   /** Set by `begin`: a standalone `enhance` never calls it and so writes no status lines. */
   #status: CaptureStatus | undefined;
   #name: string | undefined;
+  /**
+   * Notes with tables that may be in the tab with their cells still empty (see `writeTab`),
+   * newest first. More than one when a write got no answer, so either it or the one before
+   * it is what the tab holds. `#sectionsOf` uses them, and only while the tables are blank.
+   */
+  #unfinished: readonly (readonly Section[])[] = [];
+  /** Counts rewrites, so one that a timed-out pass left running can tell it is not the latest. */
+  #writes = 0;
 
   constructor(options: GoogleDocsNoteSinkOptions) {
     this.#documentId = options.documentId;
@@ -120,7 +128,7 @@ export class GoogleDocsNoteSink implements NoteSink {
     if (tab === undefined) {
       return { ok: false, error: sinkError("invalid-target", `Tab ${this.#tabId} not found in document ${this.#documentId}`) };
     }
-    return { ok: true, value: { sections: parseTabToSections(tab), userNotes: "", revision: result.value.revisionId } };
+    return { ok: true, value: { sections: this.#sectionsOf(tab), userNotes: "", revision: result.value.revisionId } };
   }
 
   async write(sections: readonly Section[], expectedRevision: string): Promise<SinkWriteResult> {
@@ -155,7 +163,7 @@ export class GoogleDocsNoteSink implements NoteSink {
     // comparison above leaves the status lines out, so a pass that changes nothing
     // never rewrites the tab just to move the time.
     if (this.#status?.state === "running") this.#status = { state: "running", updatedAt: this.#now() };
-    const result = await this.#writeTab(tab, renderSections(sections, this.#preamble()), expectedRevision);
+    const result = await this.#writeTab(tab, sections, expectedRevision);
     if (!result.ok) return writeErrorFor(result);
     return { status: "written", revision: result.revisionId ?? expectedRevision };
   }
@@ -169,19 +177,58 @@ export class GoogleDocsNoteSink implements NoteSink {
     if (!read.ok) throw new Error(read.error.message);
     const tab = findTab(read.value.tabs, this.#tabId);
     if (tab === undefined) throw new Error(`Tab ${this.#tabId} not found in document ${this.#documentId}`);
-    const result = await this.#writeTab(tab, renderSections(parseTabToSections(tab), this.#preamble()), read.value.revisionId);
+    const result = await this.#writeTab(tab, this.#sectionsOf(tab), read.value.revisionId);
     if (!result.ok) throw new Error(result.error.message);
   }
 
-  #writeTab(tab: DocsTab, rendered: RenderedSections, revision: string): Promise<TabWriteResult> {
-    return writeTab({
+  async #writeTab(tab: DocsTab, sections: readonly Section[], revision: string): Promise<TabWriteResult> {
+    const write = ++this.#writes;
+    const superseded = () => write !== this.#writes;
+    const rendered = renderSections(sections, this.#preamble());
+    const before = this.#unfinished;
+    // Set before anything is sent. The insert can be in the tab long before its answer is
+    // here, and a capture that is told to stop, or a pass that starts, does not wait for it.
+    if (rendered.tables.length > 0) this.#unfinished = [sections, ...before];
+    let tablesInserted = false;
+    const result = await writeTab({
       api: this.#api,
       documentId: this.#documentId,
       tabId: this.#tabId,
       bodyEndIndex: tab.bodyEndIndex,
       rendered,
       revision,
+      superseded,
+      onTablesInserted: () => {
+        tablesInserted = true;
+        if (!superseded()) this.#unfinished = [sections];
+      },
     });
+    if (superseded()) return result;
+    if (result.ok) this.#unfinished = [];
+    // Docs turned the first batch down, so the tab still holds what it did. With no answer
+    // it may have gone in all the same.
+    else if (!tablesInserted && !isTransientDocsError(result.error)) this.#unfinished = before;
+    return result;
+  }
+
+  /**
+   * The notes the tab holds. When it shows a half-done write, blank tables where that write's
+   * tables go, the answer is what was being written: shown blank tables as the current notes,
+   * the agent would keep them blank and the next rewrite would make that permanent. Once any
+   * cell has something in it the tab speaks for itself, including for what a person typed.
+   */
+  #sectionsOf(tab: DocsTab): readonly Section[] {
+    const shown = parseTabToSections(tab);
+    const tables = tablesOf(tab);
+    if (tables.length === 0 || !tables.every(({ table }) => table.rows.every((row) => row.every(isBlankCell)))) return shown;
+    const shape = JSON.stringify([
+      shown.map(({ heading }) => heading.trim()),
+      tables.map(({ table }) => table.rows.map((row) => row.length)),
+    ]);
+    return this.#unfinished.find((sections) => shape === JSON.stringify([
+      sections.map(({ heading }) => heading.trim()),
+      renderSections(sections).tables.map(({ rows }) => rows.map((row) => row.length)),
+    ])) ?? shown;
   }
 
   #preamble(): readonly string[] {
@@ -302,10 +349,10 @@ function listMarker(paragraph: DocsParagraph): string {
 function readErrorFor(error: DocsApiError): SinkError {
   if (error.httpStatus === 404) return sinkError("not-found", error.message, error.cause);
   if (error.httpStatus === 401 || error.httpStatus === 403) return sinkError("forbidden", error.message, error.cause);
-  // 503 (backend overload) is transient exactly like 429 (docs/CONTRACT.md §4:
-  // "503 with Retry-After is busy, not transport") — core must re-queue it
-  // cheaply rather than counting it as a permanent failure.
-  if (error.httpStatus === 429 || error.httpStatus === 503) return busySinkError(error.message, error.retryAfterMs, error.cause);
+  // Anything transient is `busy` (docs/CONTRACT.md §4), including no network at all: core
+  // turns notes off for good after three permanent read failures, and a Wi-Fi drop of about
+  // a minute reaches that. `transport` is left for an answer core cannot use.
+  if (isTransientDocsError(error)) return busySinkError(error.message, error.retryAfterMs, error.cause);
   return sinkError("transport", error.message, error.cause);
 }
 
@@ -321,8 +368,9 @@ function writeErrorFor(failure: Extract<TabWriteResult, { ok: false }>): SinkWri
     return { status: "error", error: sinkError("invalid-content", `Google Docs rejected the update: ${error.message}`, error.cause) };
   }
   if (error.httpStatus === 409 || error.httpStatus === 412 || error.httpStatus === 400) return { status: "stale" };
-  // See the matching comment in readErrorFor: 503 is treated identically to 429.
-  if (error.httpStatus === 429 || error.httpStatus === 503) {
+  // See the matching comment in readErrorFor. Here it also decides whether the closing pass
+  // is tried again, so one 502 does not cost a meeting its last stretch of notes.
+  if (isTransientDocsError(error)) {
     return { status: "busy", ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }) };
   }
   if (error.httpStatus === 404) return { status: "error", error: sinkError("not-found", error.message, error.cause) };

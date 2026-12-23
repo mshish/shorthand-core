@@ -20,6 +20,10 @@ import { Utf8LineReader } from "../ndjson.js";
  * own deadline: `EnhanceRunner` allows a pass far longer than this, and a real pass needs it.
  */
 export const DEFAULT_ACP_TIMEOUT_MS = 60_000;
+/** How long an agent gets to end after being asked, before it is made to. */
+const KILL_GRACE_MS = 2_000;
+/** How long a dead agent's last output may take to arrive while something it started keeps the pipe open. */
+const EXIT_DRAIN_MS = 250;
 /** Enough of an agent's stderr to explain a failure, for a process that lives for hours. */
 const MAX_STDERR_CHARACTERS = 8_192;
 
@@ -264,6 +268,9 @@ function extractTextFromChunk(update: unknown): string {
   return "";
 }
 
+/** The agent was still at it when the time was up or the caller gave up. */
+class AcpNoAnswerError extends AgentQueryError {}
+
 interface AcpTransportBridge {
   write(message: Record<string, unknown>): Promise<void> | void;
   close(): Promise<void> | void;
@@ -288,6 +295,7 @@ export class AcpAgentClient implements AgentClient {
     }
   >();
   readonly #sessionListeners = new Map<string, Set<(update: unknown) => void>>();
+  readonly #closing = new Set<Promise<void>>();
   #disposePromise: Promise<void> | undefined;
 
   constructor(options: AcpAgentClientOptions = {}) {
@@ -313,7 +321,28 @@ export class AcpAgentClient implements AgentClient {
     const handshake = { timeoutMs: this.#options.timeoutMs ?? DEFAULT_ACP_TIMEOUT_MS, signal: request.signal };
 
     await this.#ensureConnection();
+    const bridge = this.#bridge;
+    try {
+      return await this.#converse(request, handshake);
+    } catch (error) {
+      // It may be slow or it may be stuck, and there is no telling which. A new process is
+      // ready in seconds; waiting on this one again could cost every pass that is left, and
+      // whatever it goes on to say would be read as the next pass's answer.
+      if (error instanceof AcpNoAnswerError && bridge !== undefined && this.#bridge === bridge) {
+        if (this.#activeSessionId !== undefined) this.#notify("session/cancel", { sessionId: this.#activeSessionId });
+        this.#handleBridgeError(bridge, error);
+        // Not awaited here, only by `dispose`: the caller may want to try again at once.
+        const closing = Promise.resolve(bridge.close()).catch(() => {}).finally(() => this.#closing.delete(closing));
+        this.#closing.add(closing);
+      }
+      throw error;
+    }
+  }
 
+  async #converse(
+    request: AgentQueryRequest,
+    handshake: Readonly<{ timeoutMs: number; signal: AbortSignal | undefined }>,
+  ): Promise<AgentQueryResponse> {
     if (!this.#initialized) {
       await this.#request(
         "initialize",
@@ -372,10 +401,9 @@ export class AcpAgentClient implements AgentClient {
           },
         );
       } catch (error) {
-        // The turn may still be running. Cancel it, and never prompt in that session again:
-        // whatever it goes on to say would be read as the next pass's answer.
-        this.#notify("session/cancel", { sessionId });
-        if (this.#activeSessionId === sessionId) this.#activeSessionId = undefined;
+        // The turn failed or was given up on (`query` ends the agent then). Either way the
+        // session is not one to prompt in again.
+        if (!(error instanceof AcpNoAnswerError) && this.#activeSessionId === sessionId) this.#activeSessionId = undefined;
         throw error;
       }
 
@@ -433,6 +461,7 @@ export class AcpAgentClient implements AgentClient {
       }
       this.#bridge = undefined;
     }
+    await Promise.all(this.#closing);
 
     if (this.#scratchDirCreated && this.#scratchDir) {
       try {
@@ -545,7 +574,7 @@ export class AcpAgentClient implements AgentClient {
         this.#handleBridgeError(bridge, new AgentQueryError(`ACP agent child process error: ${msg}`));
       });
 
-      child.once("close", (code) => {
+      const died = (code: number | null) => {
         if (!this.#disposePromise) {
           const stderrMsg = stderrCapture.text.trim() ? ` (stderr: ${stderrCapture.text.trim()})` : "";
           this.#handleBridgeError(
@@ -553,7 +582,11 @@ export class AcpAgentClient implements AgentClient {
             new AgentQueryError(`ACP agent child process closed unexpectedly with code ${code}${stderrMsg}`),
           );
         }
-      });
+      };
+      child.once("close", died);
+      // "close" waits for the pipes too, which a program the agent started can hold open long
+      // after the agent itself is gone.
+      child.once("exit", (code) => setTimeout(() => died(code), EXIT_DRAIN_MS).unref());
 
       const bridge: AcpTransportBridge = {
         write: (msg: Record<string, unknown>) => {
@@ -561,22 +594,28 @@ export class AcpAgentClient implements AgentClient {
             child.stdin.write(`${JSON.stringify(msg)}\n`);
           }
         },
-        close: () => {
+        close: async () => {
           try {
             child.stdin?.end();
-          } catch {
-            // swallowed
-          }
-          if (child.exitCode === null && child.signalCode === null) {
-            try {
+            if (child.exitCode === null && child.signalCode === null) {
+              const exited = new Promise<unknown>((resolveExit) => { child.once("exit", resolveExit); child.once("close", resolveExit); });
               if (process.platform === "win32" && child.pid) {
                 spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
               } else {
                 child.kill();
               }
-            } catch {
-              // swallowed
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([exited, new Promise<void>((resolveTimer) => { timer = setTimeout(resolveTimer, KILL_GRACE_MS); })]);
+              clearTimeout(timer);
+              if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
             }
+            // A program the agent started can hold these open after it. This process isn't
+            // kept waiting for that: a capture ends when its meeting does.
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            child.unref();
+          } catch {
+            // swallowed
           }
         },
       };
@@ -648,13 +687,13 @@ export class AcpAgentClient implements AgentClient {
       };
       const onAbort = () => {
         settle();
-        reject(new AgentQueryError("Agent query aborted."));
+        reject(new AcpNoAnswerError("Agent query aborted."));
       };
       signal?.addEventListener("abort", onAbort, { once: true });
       if (timeoutMs !== undefined && timeoutMs > 0) {
         timer = setTimeout(() => {
           settle();
-          reject(new AgentQueryError(`ACP request '${method}' timed out after ${timeoutMs}ms.`));
+          reject(new AcpNoAnswerError(`ACP request '${method}' timed out after ${timeoutMs}ms.`));
         }, timeoutMs);
       }
 

@@ -59,13 +59,26 @@ describe("AcpAgentClient carries on after", () => {
   });
 
   test("a turn that timed out, without reading its late answer as the next one's", async () => {
-    const { client } = await agent({ SLOW_FIRST: "500" }, 300);
+    const { client, received } = await agent({ SLOW_FIRST: "1500" }, 1_000);
     await expect(client.query(request())).rejects.toThrow("timed out");
-    await new Promise((resolve) => setTimeout(resolve, 100));
     const next = await client.query(request({ sessionId: "s1" }));
-    expect(next.sessionId).toBe("s2");
     expect(next.diagnostics).toBeUndefined();
-    expect(heading(next.structuredOutput)).toBe("Pass 2");
+    expect(heading(next.structuredOutput)).toBe("Pass 1");
+    expect((await received()).filter((line) => line === "start")).toHaveLength(2);
+  });
+
+  test("the agent gets stuck, on the very next query, and ends even one that ignores being asked to", async () => {
+    const { client, received } = await agent({ STUCK_FIRST: "1" }, 1_000);
+    await expect(client.query(request())).rejects.toThrow("timed out");
+    expect(heading((await client.query(request())).structuredOutput)).toBe("Pass 1");
+    expect((await received()).filter((line) => line === "start")).toHaveLength(2);
+  });
+
+  test("the agent dies while a program it started keeps its output open", async () => {
+    const { client } = await agent({ DIE_AFTER: "1", LEAVE_BEHIND: "1" });
+    await client.query(request());
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(heading((await client.query(request())).structuredOutput)).toBe("Pass 1");
   });
 
   // 3 is also the id of our own session/prompt request.

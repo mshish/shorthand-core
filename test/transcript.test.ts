@@ -106,6 +106,21 @@ describe("TranscriptStore", () => {
     expect(sent).toEndWith("] Decision: we cancel the March launch.");
   });
 
+  test.each([
+    ["said again at the end", "Okay.", "Dana owns refunds from Monday. Ship the fix Friday. Okay."],
+    ["tidied away, then said later", "So", "Cancel the Acme contract on Friday, so tell Dana today."],
+  ])("an opening word %s does not count everything before it as sent", (_when, opening, text) => {
+    expect(sentWithFinal([["me", opening]], text, "me")).toEndWith(`] ${text}`);
+  });
+
+  test("words are still found after a long stretch the final left out", () => {
+    const loop = numbered(450, (index) => `loop${index}`).join(" ");
+    const after = numbered(30, (index) => `later${index}`).join(" ");
+    const sent = sentWithFinal([["me", `We start now. ${loop} I think we should do that. ${after}`]],
+      `We start now. I think we should do that. ${after} Refund Acme now. I think we should do that.`, "me");
+    expect(sent).toEndWith("] Refund Acme now. I think we should do that.");
+  });
+
   test("a two-speaker final sends only the turns the partials did not", () => {
     const me = numbered(40, (index) => `Question ${index} about the rollout.`);
     const them = numbered(40, (index) => `Answer ${index} is yes.`);

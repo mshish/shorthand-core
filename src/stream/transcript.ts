@@ -269,6 +269,8 @@ export function enhancementDelta(update: TranscriptUpdate): string {
 const ANCHOR_WORDS = 4;
 /** How far ahead in what was sent the next match may be: past tidying, short of a phrase said again later. */
 const LONGEST_SKIP_WORDS = 400;
+/** How many words in a row settle a match further ahead than that. A phrase said twice is shorter. */
+const FAR_ANCHOR_WORDS = 12;
 
 /**
  * What the final says that the partials had not already sent. The two are not the same text:
@@ -342,6 +344,11 @@ type MatchedUp = Readonly<{ next: number; words: number }>;
 function matchUp(said: readonly Word[], sent: readonly Word[]): MatchedUp {
   const size = Math.min(ANCHOR_WORDS, said.length, sent.length);
   if (size === 0) return { next: 0, words: 0 };
+  if (sent.length < ANCHOR_WORDS) {
+    // An "okay" or two is no landmark: it can turn up anywhere in the final. It only counts
+    // where it was said, at the start.
+    return sent.every((word, index) => said[index]?.key === word.key) ? { next: size, words: 1 } : { next: 0, words: 0 };
+  }
   const run = (list: readonly Word[], start: number) => list.slice(start, start + size).map((word) => word.key).join(" ");
   const places = new Map<string, number[]>();
   for (let start = 0; start + size <= sent.length; start += 1) {
@@ -354,13 +361,22 @@ function matchUp(said: readonly Word[], sent: readonly Word[]): MatchedUp {
   let next = 0;
   let matched = 0;
   for (let start = 0; start + size <= said.length; start += 1) {
-    const place = places.get(run(said, start))?.find((each) => each >= from);
-    if (place === undefined || place - from > LONGEST_SKIP_WORDS) continue;
+    const place = places.get(run(said, start))?.find((each) => each >= from
+      && (each - from <= LONGEST_SKIP_WORDS || agreeFor(FAR_ANCHOR_WORDS, said, start, sent, each)));
+    if (place === undefined) continue;
     from = place + 1;
     next = start + size;
     matched += 1;
   }
   return { next, words: matched };
+}
+
+function agreeFor(count: number, said: readonly Word[], start: number, sent: readonly Word[], place: number): boolean {
+  for (let index = 0; index < count; index += 1) {
+    const word = said[start + index];
+    if (word === undefined || word.key !== sent[place + index]?.key) return false;
+  }
+  return true;
 }
 
 /** `text` from its word number `next` on. */

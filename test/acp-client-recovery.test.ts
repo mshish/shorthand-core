@@ -67,7 +67,7 @@ describe("AcpAgentClient carries on after", () => {
     expect((await received()).filter((line) => line === "start")).toHaveLength(2);
   });
 
-  test("the agent gets stuck, on the very next query, and ends even one that ignores being asked to", async () => {
+  test("the agent gets stuck, on the very next query, without the words of one that talks on when told to stop", async () => {
     const { client, received } = await agent({ STUCK_FIRST: "1" }, 1_000);
     await expect(client.query(request())).rejects.toThrow("timed out");
     expect(heading((await client.query(request())).structuredOutput)).toBe("Pass 1");

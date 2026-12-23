@@ -555,7 +555,9 @@ export class AcpAgentClient implements AgentClient {
         if (line.length === 0) return;
         try {
           const parsed = JSON.parse(line);
-          this.#handleMessage(parsed);
+          // An agent told to stop can keep talking for a moment. Its words are not the
+          // answer to what its replacement was asked.
+          if (this.#bridge === bridge) this.#handleMessage(parsed);
         } catch {
           // ignore invalid json from stdout
         }
@@ -656,7 +658,7 @@ export class AcpAgentClient implements AgentClient {
           while (!closed) {
             const { done, value } = await reader.read();
             if (done) break;
-            this.#handleMessage(value);
+            if (this.#bridge === bridge) this.#handleMessage(value);
           }
           if (!closed) this.#handleBridgeError(bridge, new AgentQueryError("ACP agent closed the connection."));
         } catch (err) {

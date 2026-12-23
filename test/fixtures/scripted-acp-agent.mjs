@@ -4,7 +4,7 @@
 //   SLOW_FIRST=ms       the first process answers its first prompt late, ignoring session/cancel, one turn at a time
 //   ASK_PERMISSION=id   asks for permission under that request id before answering
 //   SILENT=1            never answers anything
-//   STUCK_FIRST=1       the first process answers the handshake, then nothing, and ignores SIGTERM
+//   STUCK_FIRST=1       the first process answers the handshake, then nothing; told to stop, it talks on
 //   LEAVE_BEHIND=1      starts a program that keeps this one's output open after it exits
 //   DIE_READING=1       exits as soon as a prompt starts to arrive
 // It logs every line it receives to ACP_LOG.
@@ -18,7 +18,7 @@ const log = (line) => { if (ACP_LOG) appendFileSync(ACP_LOG, `${line}\n`); };
 log("start");
 const isFirst = !ACP_LOG || readFileSync(ACP_LOG, "utf8").split("\n").filter((line) => line === "start").length === 1;
 let stuck = false;
-if (STUCK_FIRST && isFirst) process.on("SIGTERM", () => {});
+if (STUCK_FIRST && isFirst) process.on("SIGTERM", () => setInterval(() => say("s1", "Left over"), 2));
 if (LEAVE_BEHIND) spawn("sleep", ["20"], { stdio: ["ignore", "inherit", "inherit"] });
 
 let sessions = 0;
@@ -26,9 +26,18 @@ let prompts = 0;
 const waiting = new Map();
 let turn = Promise.resolve();
 
+function say(sessionId, heading) {
+  send({ method: "session/update", params: { sessionId, update: {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: JSON.stringify({ sections: [{ heading, markdown: "notes" }] }) },
+  } } });
+}
+
 async function prompt({ id, params }) {
   const n = ++prompts;
   if (n === 1 && SLOW_FIRST && isFirst) await new Promise((resolve) => setTimeout(resolve, Number(SLOW_FIRST)));
+  // Long enough for the stuck one's leftovers to arrive in the middle of this turn.
+  if (STUCK_FIRST) await new Promise((resolve) => setTimeout(resolve, 200));
   if (ASK_PERMISSION) {
     const requestId = Number(ASK_PERMISSION);
     const reply = new Promise((resolve) => waiting.set(requestId, resolve));
@@ -37,10 +46,7 @@ async function prompt({ id, params }) {
     ] } });
     await reply;
   }
-  send({ method: "session/update", params: { sessionId: params.sessionId, update: {
-    sessionUpdate: "agent_message_chunk",
-    content: { type: "text", text: JSON.stringify({ sections: [{ heading: `Pass ${n}`, markdown: "notes" }] }) },
-  } } });
+  say(params.sessionId, `Pass ${n}`);
   send({ id, result: { stopReason: "end_turn" } });
   if (DIE_AFTER && n >= Number(DIE_AFTER)) setTimeout(() => process.exit(1), 10);
 }

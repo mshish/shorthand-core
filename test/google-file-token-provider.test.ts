@@ -184,6 +184,19 @@ describe("FileTokenProvider.getAccessToken", () => {
     });
   });
 
+  test.each([
+    ["the message", new Error("invalid_client")],
+    ["the status", Object.assign(new Error("Unauthorized"), { response: { status: 401 } })],
+  ])("maps a credential Google turns down to not-authorized, by %s", async (_by, error) => {
+    const provider = new FileTokenProvider({
+      credentialsPath: await writeJson(await scratchPath(), VALID),
+      refreshAccessToken: async () => { throw error; },
+    });
+    expect(await provider.getAccessToken()).toEqual({
+      ok: false, error: { code: "not-authorized", message: expect.stringContaining("reconnect") },
+    });
+  });
+
   test("maps a network failure to transport", async () => {
     const path = await writeJson(await scratchPath(), VALID);
     const provider = new FileTokenProvider({

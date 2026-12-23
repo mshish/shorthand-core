@@ -1,5 +1,5 @@
 import { CALLOUT_FILLS, renderSections, type CalloutType, type RenderedSections, type RgbColor } from "./renderer.js";
-import { findTab, writeTab, type TabWriteResult } from "./tab-writer.js";
+import { findTab, isBlankCell, tablesOf, type TabWriteResult, writeTab } from "./tab-writer.js";
 import { isTransientDocsError, type DocsApiError, type DocsBlock, type DocsParagraph, type DocsTab, type DocsTable, type GoogleDocsApi } from "./docs-client.js";
 import type { Section } from "../note/markers.js";
 import { captureStatusLines, isoDate, weekdayDate, type CaptureStatus } from "../note/capture-status.js";
@@ -67,11 +67,13 @@ export class GoogleDocsNoteSink implements NoteSink {
   #status: CaptureStatus | undefined;
   #name: string | undefined;
   /**
-   * The notes a write left half done: their text and empty tables are in the tab, the tables'
-   * cells are not (see `writeTab`). Until a write succeeds these stand in for what the tab
-   * says, or the next pass would be shown blank tables as the current notes and keep them.
+   * Notes with tables that may be in the tab with their cells still empty (see `writeTab`),
+   * newest first. More than one when a write got no answer, so either it or the one before
+   * it is what the tab holds. `#sectionsOf` uses them, and only while the tables are blank.
    */
-  #unfinished: readonly Section[] | undefined;
+  #unfinished: readonly (readonly Section[])[] = [];
+  /** Counts rewrites, so one that a timed-out pass left running can tell it is not the latest. */
+  #writes = 0;
 
   constructor(options: GoogleDocsNoteSinkOptions) {
     this.#documentId = options.documentId;
@@ -126,7 +128,7 @@ export class GoogleDocsNoteSink implements NoteSink {
     if (tab === undefined) {
       return { ok: false, error: sinkError("invalid-target", `Tab ${this.#tabId} not found in document ${this.#documentId}`) };
     }
-    return { ok: true, value: { sections: this.#unfinished ?? parseTabToSections(tab), userNotes: "", revision: result.value.revisionId } };
+    return { ok: true, value: { sections: this.#sectionsOf(tab), userNotes: "", revision: result.value.revisionId } };
   }
 
   async write(sections: readonly Section[], expectedRevision: string): Promise<SinkWriteResult> {
@@ -175,22 +177,56 @@ export class GoogleDocsNoteSink implements NoteSink {
     if (!read.ok) throw new Error(read.error.message);
     const tab = findTab(read.value.tabs, this.#tabId);
     if (tab === undefined) throw new Error(`Tab ${this.#tabId} not found in document ${this.#documentId}`);
-    const result = await this.#writeTab(tab, this.#unfinished ?? parseTabToSections(tab), read.value.revisionId);
+    const result = await this.#writeTab(tab, this.#sectionsOf(tab), read.value.revisionId);
     if (!result.ok) throw new Error(result.error.message);
   }
 
   async #writeTab(tab: DocsTab, sections: readonly Section[], revision: string): Promise<TabWriteResult> {
+    const write = ++this.#writes;
+    const superseded = () => write !== this.#writes;
+    const rendered = renderSections(sections, this.#preamble());
+    const before = rendered.tables.length === 0 ? [] : [sections, ...this.#unfinished];
+    let tablesInserted = false;
     const result = await writeTab({
       api: this.#api,
       documentId: this.#documentId,
       tabId: this.#tabId,
       bodyEndIndex: tab.bodyEndIndex,
-      rendered: renderSections(sections, this.#preamble()),
+      rendered,
       revision,
+      superseded,
+      onTablesInserted: () => {
+        tablesInserted = true;
+        // Set now, not when filling fails: a pass that runs out of time stops waiting for
+        // this write, and the next one can read the tab while its tables are still blank.
+        if (!superseded()) this.#unfinished = [sections];
+      },
     });
-    if (result.ok) this.#unfinished = undefined;
-    else if (result.tablesEmpty) this.#unfinished = sections;
+    if (superseded()) return result;
+    if (result.ok) this.#unfinished = [];
+    // No answer to the first batch: it may have gone in all the same.
+    else if (!tablesInserted && before.length > 0 && isTransientDocsError(result.error)) this.#unfinished = before;
     return result;
+  }
+
+  /**
+   * The notes the tab holds. When it shows a half-done write, blank tables where that write's
+   * tables go, the answer is what was being written: shown blank tables as the current notes,
+   * the agent would keep them blank and the next rewrite would make that permanent. Once any
+   * cell has something in it the tab speaks for itself, including for what a person typed.
+   */
+  #sectionsOf(tab: DocsTab): readonly Section[] {
+    const shown = parseTabToSections(tab);
+    const tables = tablesOf(tab);
+    if (tables.length === 0 || !tables.every(({ table }) => table.rows.every((row) => row.every(isBlankCell)))) return shown;
+    const shape = JSON.stringify([
+      shown.map(({ heading }) => heading.trim()),
+      tables.map(({ table }) => table.rows.map((row) => row.length)),
+    ]);
+    return this.#unfinished.find((sections) => shape === JSON.stringify([
+      sections.map(({ heading }) => heading.trim()),
+      renderSections(sections).tables.map(({ rows }) => rows.map((row) => row.length)),
+    ])) ?? shown;
   }
 
   #preamble(): readonly string[] {

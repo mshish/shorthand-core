@@ -83,13 +83,21 @@ type DocsResource = Pick<docs_v1.Docs, "documents">;
  * laptop that slept or changed networks leaves sockets that never answer and never fail.
  */
 export const GOOGLE_REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * The same for reading a document. The limit covers the whole download, not only the wait for
+ * it to start, and a doc with a few long meetings in it can take a slow connection a while.
+ */
+export const GOOGLE_READ_TIMEOUT_MS = 60_000;
 
 export class GoogleApiDocsClient implements GoogleDocsApi {
   readonly #documents: DocsResource["documents"];
   readonly #request: Readonly<{ timeout: number }>;
+  readonly #read: Readonly<{ timeout: number; retryConfig: Readonly<{ noResponseRetries: number }> }>;
 
   constructor(tokenProvider: TokenProvider, docsResource?: DocsResource, options: Readonly<{ requestTimeoutMs?: number }> = {}) {
     this.#request = { timeout: options.requestTimeoutMs ?? GOOGLE_REQUEST_TIMEOUT_MS };
+    // gaxios tries a GET that got no answer twice more by default, three minutes in all here.
+    this.#read = { timeout: options.requestTimeoutMs ?? GOOGLE_READ_TIMEOUT_MS, retryConfig: { noResponseRetries: 1 } };
     if (docsResource !== undefined) {
       this.#documents = docsResource.documents;
       return;
@@ -119,7 +127,7 @@ export class GoogleApiDocsClient implements GoogleDocsApi {
         // of collapsing everything to httpStatus 0 -> transport. not-authorized and
         // revoked both map to 401 (readErrorFor/writeErrorFor turn that into
         // "forbidden", the correct "go re-authenticate" signal); transport stays at
-        // 0, which already falls through to "transport".
+        // 0, which they turn into "busy", like any request that got no answer.
         const httpStatus = result.error.code === "transport" ? 0 : 401;
         // OAuth2Client.requestAsync's own catch handler unconditionally reads
         // `res.config.data` off whatever `.response` is present (to check
@@ -142,7 +150,7 @@ export class GoogleApiDocsClient implements GoogleDocsApi {
 
   async getDocument(documentId: string): Promise<DocsApiResult<GetDocumentValue>> {
     try {
-      const response = await this.#documents.get({ documentId, includeTabsContent: true }, this.#request);
+      const response = await this.#documents.get({ documentId, includeTabsContent: true }, this.#read);
       const revisionId = response.data.revisionId;
       // docs/CONTRACT.md §2.3 requires revision to be a non-empty string. Silently
       // defaulting to "" here would hand that empty string straight back as the

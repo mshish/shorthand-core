@@ -69,6 +69,83 @@ describe("a Google Docs capture on a bad connection", () => {
   });
 });
 
+describe("notes with a table, written over a connection that loses answers", () => {
+  const table = (owner: string) => ({ heading: "Owners", markdown: `| Owner | Task |\n| --- | --- |\n| ${owner} | Deck |` });
+
+  /** `before` drops a request on its way there; `after` lets Docs do it and drops the answer. */
+  function lossy() {
+    const fake = new FakeDocs();
+    const real = fake.resource() as unknown as { documents: Record<"get" | "batchUpdate", (...args: unknown[]) => Promise<unknown>> };
+    const lose: { before?: (batch: number) => boolean; after?: (batch: number) => boolean } = {};
+    const lost = () => Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+    let batch = -1;
+    const resource = {
+      documents: {
+        get: real.documents.get,
+        batchUpdate: async (...args: unknown[]) => {
+          batch += 1;
+          const now = batch;
+          if (lose.before?.(now)) throw lost();
+          const result = await real.documents.batchUpdate(...args);
+          if (lose.after?.(now)) throw lost();
+          return result;
+        },
+      },
+    };
+    const sink = new GoogleDocsNoteSink({ documentId: "d1", tabId: "owned", api: new GoogleApiDocsClient(token, resource as never) });
+    const shown = async () => {
+      const read = await sink.read();
+      if (!read.ok) throw new Error(read.error.message);
+      return read.value;
+    };
+    return { fake, sink, lose, shown, nextBatch: () => batch + 1 };
+  }
+
+  test("does not fill the cells twice when only the answer was lost", async () => {
+    const { fake, sink, lose } = lossy();
+    lose.after = (batch) => batch === 1;
+    expect(await sink.write([table("Mike")], fake.revisionId)).toMatchObject({ status: "written" });
+    expect(fake.tables()).toEqual([[["Owner", "Task"], ["Mike", "Deck"]]]);
+  });
+
+  test("does not take blank tables for the notes when the insert went in unanswered", async () => {
+    const { fake, sink, lose, shown, nextBatch } = lossy();
+    await sink.begin();
+    const insert = nextBatch();
+    lose.after = (batch) => batch === insert;
+    expect(await sink.write([table("Mike")], fake.revisionId)).toMatchObject({ status: "busy" });
+    expect((await shown()).sections).toEqual([table("Mike")]);
+    await sink.finish("complete");
+    expect(fake.tables()).toEqual([[["Owner", "Task"], ["Mike", "Deck"]]]);
+  });
+
+  test("shows what a person typed once the tables are filled", async () => {
+    const { fake, sink, lose, shown } = lossy();
+    lose.after = (batch) => batch === 1;
+    await sink.write([table("Mike")], fake.revisionId);
+    const filled = await shown();
+    expect(await sink.write(filled.sections, filled.revision)).toMatchObject({ status: "unchanged" });
+    const inTab = fake.body.find((element) => element.kind === "t") as unknown as { rows: { content: { units: unknown[] }[] }[][] };
+    inTab.rows[1]![0]!.content[0]!.units.splice(0, 4, ..."Anna".split("").map((ch) => ({ ch, style: {} })));
+    expect((await shown()).sections[0]!.markdown).toContain("Anna");
+  });
+
+  test("a write left behind by a timed-out pass does not touch the next pass's notes", async () => {
+    const { fake, sink, lose, nextBatch } = lossy();
+    await sink.begin();
+    const fill = nextBatch() + 1;
+    lose.before = (batch) => batch === fill;
+    const left = sink.write([table("old")], fake.revisionId);
+    while (nextBatch() <= fill) await new Promise((resolve) => setTimeout(resolve, 5));
+    const newer = [table("new"), { heading: "Later", markdown: "decision made" }];
+    expect(await sink.write(newer, fake.revisionId)).toMatchObject({ status: "written" });
+    await left;
+    await sink.finish("complete");
+    expect(fake.tables()).toEqual([[["Owner", "Task"], ["new", "Deck"]]]);
+    expect(JSON.stringify(fake.document())).toContain("decision made");
+  });
+});
+
 describe("a Google request that never gets an answer", () => {
   /** Accepts connections and says nothing, like a socket left over from before a sleep. */
   async function withSilentServer(run: (url: string) => Promise<void>): Promise<void> {

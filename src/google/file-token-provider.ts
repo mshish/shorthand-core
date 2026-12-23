@@ -152,6 +152,13 @@ export class FileTokenProvider implements TokenProvider {
       if (code === "invalid_grant" || message === "invalid_grant") {
         return { ok: false, error: tokenError("revoked", "Google revoked this credential; reconnect your Google account, then retry.") };
       }
+      // Google answered and said no to the credential itself, for instance `invalid_client`
+      // when the OAuth client was deleted. Called `transport` it would look like a network
+      // that may come back, and the capture would keep waiting for it.
+      const status = (error as { response?: { status?: number } }).response?.status;
+      if (status === 400 || status === 401 || message === "invalid_client" || message === "unauthorized_client") {
+        return { ok: false, error: tokenError("not-authorized", `Google did not accept this credential (${message}); reconnect your Google account, then retry.`) };
+      }
       return { ok: false, error: tokenError("transport", message) };
     }
   }

@@ -881,7 +881,7 @@ describe("EnhanceRunner wall-clock window and failure isolation", () => {
     expect(tag(agent.requests[0]!.prompt, "new_committed_transcript")).toBe("keep capturing");
   });
 
-  test("a busy target never costs transcript, however long it lasts", async () => {
+  test("a busy target never uses up the retries a delta gets", async () => {
     const agent = new FakeAgent([Promise.resolve(response())]);
     let busy = true;
     const runner = makeRunner({
@@ -902,6 +902,27 @@ describe("EnhanceRunner wall-clock window and failure isolation", () => {
     busy = false;
     expect((await runner.enhanceNow("link")).status).toBe("completed");
     expect(tag(agent.requests[0]!.prompt, "new_committed_transcript")).toBe(said.join("\n"));
+  });
+
+  test("a target too busy to write to is tried less and less often, since each try costs a model call", async () => {
+    let calls = 0;
+    const agent: AgentClient = { query: async () => { calls += 1; return response(); } };
+    let nowMs = 0;
+    const runner = makeRunner({
+      agent, minNewChars: 1, minIntervalMs: 1_000, now: () => nowMs,
+      sink: new FakeSink({ cwd: process.cwd(), write: async () => ({ status: "busy" }) }),
+    });
+    runner.appendTranscript("said once");
+    const tried: number[] = [];
+    for (; nowMs <= 1_000_000; nowMs += 1_000) {
+      const before = calls;
+      await runner.tick();
+      if (calls > before) tried.push(nowMs / 1_000);
+    }
+    expect(tried.slice(0, 6)).toEqual([0, 1, 3, 7, 15, 31]);
+    // Never longer than five minutes apart, so notes are not far behind once it lets go.
+    expect(Math.max(...tried.slice(1).map((at, index) => at - tried[index]!))).toBe(300);
+    runner.stop();
   });
 
   test("marker-bearing model output is rejected before the writer is called", async () => {

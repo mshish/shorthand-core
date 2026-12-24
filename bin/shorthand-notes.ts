@@ -61,7 +61,7 @@ import type { NoteCraftApi, NoteCraftTranscriptMirror } from "shorthand-core/not
 function usage(message?: string): number {
   if (message !== undefined) console.error(message);
   console.error(
-    "Usage:\n  shorthand-notes capture --note <meeting-note.md> [--vault <path>] [--sidecar <transcript.md>] [--shorthand <path>] [--fake-stream [script-path]] [--no-reconnect] [--exit-after-session] [--enhance] [--assisted-notes] [--guidance-file <path>] [--sink markdown|google|notecraft] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--google-transcript] [--notecraft-notebooks <folder>] [--notecraft-section <path>] [--notecraft-week <title>] [--notecraft-cli <path>] [--notecraft-transcript] [--backend claude|llm|codex|cursor|acp] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--claude-effort <effort>] [--codex-exe <path>] [--codex-model <model>] [--codex-effort <effort>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes enhance --note <path> --transcript <path> [--vault <path>] [--tier tick|link] [--sink markdown|google|notecraft] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--notecraft-notebooks <folder>] [--notecraft-section <path>] [--notecraft-week <title>] [--notecraft-cli <path>] [--backend claude|llm|codex|cursor|acp] [--dry-run] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--claude-effort <effort>] [--codex-exe <path>] [--codex-model <model>] [--codex-effort <effort>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes init-note --vault <path> --note <path> [--title <text>] [--sidecar <path>]\n  shorthand-notes read-block --note <path> [--vault <path>]\n  shorthand-notes set-sections --note <path> [--vault <path>] --json <file> (--expect-hash <sha256> | --force)\n  shorthand-notes default-guidance [--assisted-notes] [--sink markdown|google|notecraft]\n\n--backend llm makes its requests through the running Shorthand app, which holds the provider key; open Shorthand before capture.",
+    "Usage:\n  shorthand-notes capture --note <meeting-note.md> [--vault <path>] [--sidecar <transcript.md>] [--shorthand <path>] [--fake-stream [script-path]] [--no-reconnect] [--exit-after-session] [--enhance] [--discard-transcript] [--assisted-notes] [--guidance-file <path>] [--sink markdown|google|notecraft] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--google-transcript] [--notecraft-notebooks <folder>] [--notecraft-section <path>] [--notecraft-week <title>] [--notecraft-cli <path>] [--notecraft-transcript] [--backend claude|llm|codex|cursor|acp] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--claude-effort <effort>] [--codex-exe <path>] [--codex-model <model>] [--codex-effort <effort>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes enhance --note <path> --transcript <path> [--vault <path>] [--tier tick|link] [--sink markdown|google|notecraft] [--google-document <id> | --google-tab-in <id> [--google-tab-under <title>] [--google-tab-title-style date|weekday]] [--notecraft-notebooks <folder>] [--notecraft-section <path>] [--notecraft-week <title>] [--notecraft-cli <path>] [--backend claude|llm|codex|cursor|acp] [--dry-run] [--agent-stub <script>] [--claude <path>] [--claude-model <model>] [--claude-effort <effort>] [--codex-exe <path>] [--codex-model <model>] [--codex-effort <effort>] [--codex-base-url <url>] [--cursor-exe <path>] [--cursor-model <model>] [--acp-exe <path>] [--acp-args <args>] [--acp-model <model>] [--llm-provider openai|anthropic|ollama|openai-compatible] [--llm-model <model>] [--llm-base-url <url>]\n  shorthand-notes init-note --vault <path> --note <path> [--title <text>] [--sidecar <path>]\n  shorthand-notes read-block --note <path> [--vault <path>]\n  shorthand-notes set-sections --note <path> [--vault <path>] --json <file> (--expect-hash <sha256> | --force)\n  shorthand-notes default-guidance [--assisted-notes] [--sink markdown|google|notecraft]\n\n--backend llm makes its requests through the running Shorthand app, which holds the provider key; open Shorthand before capture.",
   );
   return 2;
 }
@@ -76,7 +76,7 @@ const KNOWN_FLAGS = new Set([
   "--title", "--json", "--expect-hash", "--force", "--enhance", "--transcript",
   "--tier", "--dry-run", "--agent-stub", "--claude", "--claude-model", "--claude-effort", "--sink", "--backend", "--codex-exe",
   "--codex-model", "--codex-effort", "--codex-base-url", "--llm-provider", "--llm-model", "--llm-base-url",
-  "--exit-after-session", "--cursor-exe", "--cursor-model", "--acp-exe", "--acp-args", "--acp-model",
+  "--exit-after-session", "--discard-transcript", "--cursor-exe", "--cursor-model", "--acp-exe", "--acp-args", "--acp-model",
   "--google-document", "--google-tab-in", "--google-tab-under", "--google-tab-title-style", "--google-transcript", "--assisted-notes", "--guidance-file",
   "--notecraft-notebooks", "--notecraft-section", "--notecraft-week", "--notecraft-cli", "--notecraft-transcript",
 ]);
@@ -255,6 +255,13 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
 
   const noteArg = argumentValue(args, "--note");
   if (noteArg === undefined) return usage("--note is required.");
+  // `--discard-transcript`: a host that keeps no transcript wants the sidecar gone once the
+  // notes are finished. Not before, and not when they fail: until the notes hold what was
+  // said, the file is the only copy, and it is what survives a crash.
+  const discardTranscript = args.includes("--discard-transcript");
+  if (discardTranscript && !args.includes("--enhance")) {
+    return usage("--discard-transcript needs --enhance: without notes, nothing of the recording would be left.");
+  }
 
   const vault = resolve(argumentValue(args, "--vault") ?? process.cwd());
   const note = resolveFrom(vault, noteArg);
@@ -413,6 +420,7 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
 
   // Live passes wait for `begin()`: both write the same target. The transcript does not.
   let notesReady = false;
+  let wordsHeard = false;
   client.on("event", ({ generation, record }) => {
     if (exitAfterSession && record.t === "begin") {
       const identity = `${record.session}@${record.emitted_at ?? ""}`;
@@ -434,6 +442,7 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
     if (enhancer !== undefined && update !== null) {
       const delta = enhancementDelta(update);
       if (delta.length > 0) {
+        wordsHeard = true;
         enhancer.appendTranscript(delta);
         if (notesReady) enhancer.requestTick();
       }
@@ -584,6 +593,7 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
     if (enhancer !== undefined && enhancer.state.pendingCharacters > 0) enhancer.requestTick();
   };
   let sidecarComplete = true;
+  let transcriptDiscarded = false;
   try {
     let begun: Promise<void> | undefined;
     try {
@@ -665,6 +675,19 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
         const finished = finalEnhancement.status === "completed" || finalEnhancement.status === "not-ready";
         if (!finished) exitCode = 1;
         await finishNotes(notesSink, finished && !forcedStop ? "complete" : "stopped");
+        // Exit 0 as well as a finished pass: any other exit has the host tell its user that the
+        // notes failed, and the transcript is then what they have left. A pass can also finish
+        // after an earlier one lost words for good.
+        if (discardTranscript && finished && exitCode === 0 && enhancer.state.transcriptDropped) {
+          console.error("Some of what was said never reached the notes.");
+        } else if (discardTranscript && finished && exitCode === 0) {
+          try {
+            await sidecar.discard();
+            transcriptDiscarded = true;
+          } catch (error) {
+            console.error(`Could not delete the transcript: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
       } else {
         await finishNotes(notesSink, "stopped");
         console.error(`Enhancement still running after ${DEFAULT_CONFIG.enhancement.shutdownGraceMs}ms; stopping without a final pass.`);
@@ -674,11 +697,13 @@ async function runCapture(args: readonly string[], environment: NodeJS.ProcessEn
       }
     }
     console.log(`${linkedSidecarFile === undefined && noteLinked ? "Meeting note linked" : "Meeting note left unchanged"}: ${note}`);
-    if (sidecarComplete) console.log(`Sidecar written: ${sidecarPath}`);
+    if (sidecarComplete && !transcriptDiscarded) console.log(`Sidecar written: ${sidecarPath}`);
     return exitCode;
   } finally {
     // A capture that threw before its final pass still says so at the top of the notes.
     await finishNotes(notesSink, "stopped");
+    // The host promised its user no transcript, so it has to be able to say that one was kept.
+    if (discardTranscript && wordsHeard && !transcriptDiscarded) console.error(`transcript-kept: ${sidecarPath}`);
     // `dispose()`, not `stop()`: it is what ends the agent's own process (an ACP agent keeps
     // this one's event loop alive for as long as it runs) and deletes the agent's local
     // session, which holds meeting text (docs/AGENT-SESSION-PRIVACY.md). It stops the actor

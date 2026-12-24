@@ -104,6 +104,8 @@ type RunnerContext = {
   pendingTranscript: string;
   requeuedTranscript: string;
   requeueCount: number;
+  /** Set for good once a limit made the runner give up on words no pass had written yet. */
+  transcriptDropped: boolean;
   lastPassFinishedAt: number;
   /** How long to leave the target alone after that pass, whether it asked or we decided; 0 for no extra wait. */
   targetBackoffMs: number;
@@ -239,6 +241,7 @@ export class EnhanceRunner {
         pendingTranscript: "",
         requeuedTranscript: "",
         requeueCount: 0,
+        transcriptDropped: false,
         lastPassFinishedAt: Number.NEGATIVE_INFINITY,
         targetBackoffMs: 0,
         busyWrites: 0,
@@ -371,6 +374,8 @@ export class EnhanceRunner {
     pendingCharacters: number;
     inFlight: boolean;
     enhancementEnabled: boolean;
+    /** Some of the transcript never reached the notes and never will: it outlived its retries. */
+    transcriptDropped: boolean;
   }> {
     this.#syncExpiry();
     const snapshot = this.#actor.getSnapshot();
@@ -380,6 +385,7 @@ export class EnhanceRunner {
       pendingCharacters: pendingCharacters(snapshot.context),
       inFlight: !this.#stopped && snapshot.matches("running"),
       enhancementEnabled: !this.#stopped && !snapshot.matches("expired") && !snapshot.matches("disabledForReadFailures"),
+      transcriptDropped: snapshot.context.transcriptDropped,
     };
   }
 
@@ -619,15 +625,20 @@ export class EnhanceRunner {
     targetBusy: boolean,
   ): Readonly<{ disposition: "retained" | "dropped"; state: Partial<RunnerContext> }> {
     const nextCount = input.requeueCount + (targetBusy ? 0 : 1);
-    if (nextCount > this.#options.maxRequeuesPerDelta) return { disposition: "dropped", state: {} };
+    if (nextCount > this.#options.maxRequeuesPerDelta) return { disposition: "dropped", state: { transcriptDropped: true } };
     const joined = joinTranscript(input.transcript, context.requeuedTranscript);
     const tailLength = Math.max(0, this.#options.maxRequeuedCharacters - REQUEUE_DROP_MARKER.length - 1);
-    const requeuedTranscript = joined.length <= this.#options.maxRequeuedCharacters
+    const fits = joined.length <= this.#options.maxRequeuedCharacters;
+    const requeuedTranscript = fits
       ? joined
       : `${REQUEUE_DROP_MARKER}\n${joined.slice(-tailLength)}`;
     return {
       disposition: "retained",
-      state: { requeueCount: Math.max(context.requeueCount, nextCount), requeuedTranscript },
+      state: {
+        requeueCount: Math.max(context.requeueCount, nextCount),
+        requeuedTranscript,
+        ...(fits ? {} : { transcriptDropped: true }),
+      },
     };
   }
 

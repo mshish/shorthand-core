@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, jest, test } from "bun:test";
+import { access, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { SidecarWriter, type SidecarStore } from "../src/note/sidecar.js";
 import { TranscriptStore } from "../src/stream/transcript.js";
 
@@ -84,5 +87,48 @@ describe("SidecarWriter write rate", () => {
     say(" at the end");
     await writer.close();
     expect(disk.written.at(-1)).toContain("at the end");
+  });
+});
+
+describe("SidecarWriter.discard", () => {
+  async function written(fileSystem: { unlink?: typeof unlink } = {}) {
+    const directory = await mkdtemp(join(tmpdir(), ".sidecar-discard-test-"));
+    const path = join(directory, "transcript.md");
+    const writer = new SidecarWriter(path, { fileSystem });
+    meeting(writer)("Something said.");
+    await writer.close();
+    return { writer, path, cleanUp: () => rm(directory, { recursive: true, force: true }) };
+  }
+  const exists = (path: string) => access(path).then(() => true, () => false);
+
+  test("deletes the file, waiting out a scanner or editor that briefly holds it", async () => {
+    let refusals = 2;
+    const { writer, path, cleanUp } = await written({
+      unlink: (async (target: string) => {
+        if (target === path && refusals-- > 0) throw Object.assign(new Error("held"), { code: "EBUSY" });
+        await unlink(target);
+      }) as typeof unlink,
+    });
+    await writer.discard();
+    expect(await exists(path)).toBe(false);
+    await cleanUp();
+  });
+
+  test("leaves a file that someone edited after the capture", async () => {
+    const { writer, path, cleanUp } = await written();
+    await writeFile(path, "their edit");
+    await expect(writer.discard()).rejects.toThrow("changed outside Shorthand");
+    expect(await readFile(path, "utf8")).toBe("their edit");
+    await cleanUp();
+  });
+
+  test("does nothing before the first write, and says so when the store cannot delete", async () => {
+    const disk = heldStore();
+    const writer = new SidecarWriter("memory", { store: disk.store });
+    await writer.discard();
+    expect(disk.written).toEqual([]);
+    meeting(writer)("Something said.");
+    await writer.close();
+    await expect(writer.discard()).rejects.toThrow("cannot delete");
   });
 });

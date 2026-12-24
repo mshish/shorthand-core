@@ -109,6 +109,11 @@ turning on per-microstep tracing.
 | `maxConsecutiveReadFailures` | 3 | 3 (not overridden) | — | Enhancement disabled for the rest of the session; capture continues |
 | final-pass retry ladder | `[200, 500]` ms | same | — | `runFinalEnhancementWithRetries` reissues the closing `link` pass up to twice more after a timeout or requeue, preferring the target's own `retryAfterMs` |
 
+Once either of the first two limits has cost the notes some of the transcript,
+`EnhanceRunner.state.transcriptDropped` stays true. `capture --discard-transcript` reads it: a
+later pass can still succeed and the capture exit 0, and the sidecar is then the only place
+those words are.
+
 Pending transcript — text arriving while a pass is in flight — has **no cap**. In practice
 the whole-pass `timeoutMs` bounds it: 240s of speech is ~780 characters, against a 20_000
 limit on the re-queued half.

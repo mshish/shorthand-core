@@ -634,6 +634,8 @@ describe("EnhanceRunner wall-clock window and failure isolation", () => {
     runner.appendTranscript("x".repeat(200));
     expect((await runner.tick()).status).toBe("requeued");
     expect(tag(agent.requests[0]!.prompt, "new_committed_transcript")).toHaveLength(200);
+    // A host must not delete the transcript behind words that are gone from here.
+    expect(runner.state.transcriptDropped).toBe(true);
     expect((await runner.tick()).status).toBe("requeued");
     expect(tag(agent.requests[1]!.prompt, "new_committed_transcript")).toStartWith("[...earlier transcript dropped...]");
     expect(tag(agent.requests[1]!.prompt, "new_committed_transcript").length).toBeLessThanOrEqual(64);

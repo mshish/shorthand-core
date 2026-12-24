@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { chmod, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CONFIG } from "../src/config.js";
@@ -206,4 +206,92 @@ describe("a transcript file that cannot be written", () => {
     expect(result.error).toContain("changed outside Shorthand");
     expect(result.text).toBe("their edit");
   });
+});
+
+/**
+ * A host that keeps no transcript (the Shorthand app with "Save transcripts" off) still needs
+ * the file while the notes are being written: until then it is the only copy of what was said.
+ */
+describe("--discard-transcript", () => {
+  const meeting = [{ steps: [
+    [0, hello], [0, recording(1)], [0, begin(1, "a")], [30, partial(1, "We ship on Friday. ")], [30, final(1, "We ship on Friday.")],
+  ] }] satisfies readonly Connection[];
+  const discard = ["--exit-after-session", "--enhance", "--discard-transcript"];
+  const failing = async (vault: string) => {
+    const stub = join(vault, "failing.mjs");
+    await writeFile(stub, "#!/usr/bin/env node\nprocess.exit(1);\n");
+    await chmod(stub, 0o755);
+    return stub;
+  };
+  const files = async (vault: string) => (await readdir(vault)).filter((name) => name.includes("transcript"));
+
+  test("removes the transcript once the notes are finished", async () => {
+    const vault = await vaultWith(meeting);
+    const result = await capture(vault, [...discard, "--agent-stub", FAKE_AGENT], 6_000);
+    expect(result.code).toBe(0);
+    expect(await read(vault, "meeting.md")).toContain("Offline result");
+    expect(await files(vault)).toEqual([]);
+    expect(result.output).not.toContain("transcript-kept:");
+  }, 10_000);
+
+  test("keeps it, and says where, when the notes fail", async () => {
+    const vault = await vaultWith(meeting);
+    const result = await capture(vault, [...discard, "--agent-stub", await failing(vault)], 10_000);
+    expect(result.code).toBe(1);
+    expect(await read(vault, "transcript.md")).toContain("We ship on Friday.");
+    expect(result.output).toContain(`transcript-kept: ${join(vault, "transcript.md")}`);
+  }, 15_000);
+
+  test("lets the same note be captured again after the file is gone", async () => {
+    const vault = await vaultWith(meeting);
+    for (let run = 0; run < 2; run += 1) {
+      expect((await capture(vault, [...discard, "--agent-stub", FAKE_AGENT], 6_000)).code).toBe(0);
+      expect(await files(vault)).toEqual([]);
+    }
+  }, 15_000);
+
+  // A first run whose notes failed, or that ran with saving on, left words this run never saw.
+  test("takes back only what this capture added to a transcript that was already there", async () => {
+    const vault = await vaultWith(meeting);
+    const earlier = "# Shorthand Transcript\n\n## Connection 0 · Session 1\n**[COMMIT +00:01.000] me:** Kept from before.\n";
+    await writeFile(join(vault, "transcript.md"), earlier);
+    const result = await capture(vault, [...discard, "--agent-stub", FAKE_AGENT], 6_000);
+    expect(result.code).toBe(0);
+    expect(await read(vault, "transcript.md")).toBe(earlier);
+  }, 10_000);
+
+  // The closing pass succeeds and the capture exits 0, yet the notes never saw the start.
+  test("keeps it when an earlier failed pass lost some of the words for good", async () => {
+    const words = "We ship on Friday. ".repeat(1_500);
+    const vault = await vaultWith([{ steps: [
+      [0, hello], [0, recording(1)], [0, begin(1, "a")], [30, partial(1, words)], [1_500, final(1, words)],
+    ] }]);
+    const stub = join(vault, "fails-once.mjs");
+    await writeFile(stub, `#!/usr/bin/env node
+import { existsSync, writeFileSync } from "node:fs";
+const failed = ${JSON.stringify(join(vault, "failed-once"))};
+if (!existsSync(failed)) { writeFileSync(failed, ""); process.exit(1); }
+await import(${JSON.stringify(FAKE_AGENT)});
+`);
+    await chmod(stub, 0o755);
+    const result = await capture(vault, [...discard, "--agent-stub", stub], 8_000);
+    expect(result.code).toBe(0);
+    expect(await read(vault, "meeting.md")).toContain("Offline result");
+    expect(await read(vault, "transcript.md")).toContain(words.trim());
+    expect(result.output).toMatch(/never reached the notes\.\n(.*\n)*transcript-kept: /);
+  }, 12_000);
+
+  test("says nothing was kept when the recording was over before it started", async () => {
+    const vault = await vaultWith([{ steps: [[0, hello], [0, idle]] }]);
+    const result = await capture(vault, [...discard, "--agent-stub", FAKE_AGENT], 6_000);
+    expect(result.code).toBe(1);
+    expect(result.output).not.toContain("transcript-kept:");
+  }, 10_000);
+
+  test("is refused without notes, which would leave nothing of the meeting", async () => {
+    const vault = await vaultWith(meeting);
+    const result = await capture(vault, ["--exit-after-session", "--discard-transcript"], 6_000);
+    expect(result.code).toBe(2);
+    expect(result.output).toContain("--discard-transcript needs --enhance");
+  }, 10_000);
 });

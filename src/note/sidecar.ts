@@ -40,6 +40,11 @@ export interface SidecarStore {
   process<T>(
     transform: (current: string | undefined) => Readonly<{ content: string; value: T }>,
   ): Promise<T>;
+  /**
+   * Deletes the target, unless its content is no longer `expected`: then it throws and leaves
+   * the target alone. Only `SidecarWriter.discard()` needs it, so a store may leave it out.
+   */
+  remove?(expected: string): Promise<void>;
 }
 
 export type SidecarWriterOptions = Readonly<{
@@ -90,7 +95,7 @@ class FileSystemSidecarStore implements SidecarStore {
       await handle.sync();
       await handle.close();
       handle = undefined;
-      await this.#renameWithRetry(temporaryPath, current);
+      await this.#retryWhileHeld(() => this.#fs.rename(temporaryPath, this.describe), current);
       return candidate.value;
     } catch (error) {
       await handle?.close().catch(() => {});
@@ -99,15 +104,23 @@ class FileSystemSidecarStore implements SidecarStore {
     }
   }
 
+  async remove(expected: string): Promise<void> {
+    if (await this.#readCurrent() !== expected) {
+      throw new Error(`Sidecar changed outside Shorthand during capture: ${this.describe}`);
+    }
+    await this.#retryWhileHeld(() => this.#fs.unlink(this.describe), expected);
+  }
+
   /**
    * On Windows a virus scanner, a sync client or an open editor can hold the target for a
-   * moment, and the rename fails with a sharing violation. The closing flush has no later
-   * flush to repair it, so without this the end of the meeting would be missing.
+   * moment, and replacing or deleting it fails with a sharing violation. The closing flush has
+   * no later flush to repair it, so without this the end of the meeting would be missing; and
+   * nothing would come back later to delete a transcript the user asked not to keep.
    */
-  async #renameWithRetry(temporaryPath: string, expected: string | undefined): Promise<void> {
+  async #retryWhileHeld(change: () => Promise<void>, expected: string | undefined): Promise<void> {
     for (let retry = 0; ; retry += 1) {
       try {
-        await this.#fs.rename(temporaryPath, this.describe);
+        await change();
         return;
       } catch (error) {
         const delayMs = RENAME_RETRY_DELAYS_MS[retry];
@@ -154,6 +167,8 @@ export class SidecarWriter extends EventEmitter<SidecarWriterEvents> {
   #writesPending = 0;
   #changedDuringWrite = false;
   #targetEstablished = false;
+  /** What the target held before this writer's first write; undefined when that was nothing. */
+  #original: string | undefined;
   #gapId = 0;
   readonly #onCommit: ((content: string) => void) | undefined;
 
@@ -220,6 +235,28 @@ export class SidecarWriter extends EventEmitter<SidecarWriterEvents> {
     await this.#writeChain;
   }
 
+  /**
+   * Takes this writer's transcript back out of the target, after `close()`: the target is
+   * deleted, or, when it already held an earlier capture's transcript, returned to that. The
+   * earlier words are not this writer's to delete, because it cannot know whether they ever
+   * reached any notes.
+   */
+  async discard(): Promise<void> {
+    if (!this.#targetEstablished) return;
+    const original = this.#original;
+    if (original === undefined) {
+      if (this.#store.remove === undefined) throw new Error(`This transcript store cannot delete ${this.path}.`);
+      await this.#store.remove(this.#persisted);
+      return;
+    }
+    await this.#store.process((current) => {
+      if (current !== this.#persisted) {
+        throw new Error(`Sidecar changed outside Shorthand during capture: ${this.path}`);
+      }
+      return { content: original, value: undefined };
+    });
+  }
+
   render(): string {
     return this.#renderWithBase(this.#base);
   }
@@ -262,13 +299,16 @@ export class SidecarWriter extends EventEmitter<SidecarWriterEvents> {
     });
     // A store may retry the callback. Mutating writer state inside it would make
     // the second invocation observe a commit that never happened.
+    if (!this.#targetEstablished) this.#original = committed.original;
     this.#base = committed.base;
     this.#persisted = committed.persisted;
     this.#targetEstablished = committed.targetEstablished;
     this.#onCommit?.(committed.persisted);
   }
 
-  #candidateState(current: string | undefined): Readonly<{ base: string; targetEstablished: boolean }> {
+  #candidateState(
+    current: string | undefined,
+  ): Readonly<{ base: string; targetEstablished: boolean; original?: string }> {
     if (this.#targetEstablished) {
       if (current === undefined) throw new Error(`Sidecar disappeared during capture: ${this.path}`);
       if (current !== this.#persisted) {
@@ -289,6 +329,7 @@ export class SidecarWriter extends EventEmitter<SidecarWriterEvents> {
     return {
       base: `${existing}${separator}## Resumed ${this.#resumeTimestamp}`,
       targetEstablished: true,
+      original: existing,
     };
   }
 }

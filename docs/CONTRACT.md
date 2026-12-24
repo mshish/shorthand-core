@@ -76,6 +76,7 @@ interface SidecarStore {
   process<T>(
     transform: (current: string | undefined) => Readonly<{ content: string; value: T }>,
   ): Promise<T>;
+  remove?(expected: string): Promise<void>;
 }
 ```
 
@@ -90,6 +91,12 @@ in `DESIGN.md`. An Obsidian adapter should implement this port with `Vault.proce
 callback supplies the stronger boundary. `describe` is the human-readable target used by status
 and errors. Supplying both `store` and the legacy filesystem test seam is rejected because it
 would make persistence ownership ambiguous.
+
+`SidecarWriter.discard()`, called after `close()`, takes the writer's own transcript back out: it
+deletes the target through `remove`, or, when the target already held an earlier capture's
+transcript, writes that back through `process`. `remove` must throw and leave the target alone
+when its content is no longer `expected`. A store that leaves `remove` out works for everything
+else; `discard()` then rejects rather than leaving a file its caller believes is gone.
 
 A second hole the `exports` map cannot see: a **relative** import that escapes a consumer's
 own root (`../../src/note/writer.js`) bypasses bare-specifier resolution entirely. **Nothing
